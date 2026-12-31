@@ -1,0 +1,229 @@
+/// Entrada do CLI swarm.
+namespace swarm
+
+@derive(std.Json)
+pub struct JsonReport {
+    pub plan: swarm.Plan,
+    pub final: str,
+    pub usage: swarm.UsageReport,
+    pub session_id: str,
+    pub thread_id: str,
+    pub run_id: str,
+    pub run_dir: str,
+}
+
+fn out_line(s: str) -> u8 needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    0u8
+}
+
+fn print_usage() -> u8 needs { std.sys.Stdio } {
+    out_line("${swarm.USAGE}\n")
+}
+
+/// Resumo de uma execução no stderr.
+fn print_summary(outcome: swarm.RunOutcome) needs { std.sys.Stdio } {
+    let n = outcome.workers.len()
+    let ok = 0u64
+    let i = 0u64
+    while i < n {
+        let w = outcome.workers.get_view(i) ?? break
+        if w.ok {
+            ok += 1
+        }
+        i += 1
+    }
+    let secs = outcome.duration_ms.to_f64() / 1000.0
+    std.sys.Stdio.eprintln("resumo: workers $ok/$n ok | ${secs}s | ${outcome.usage.totals.total_tokens} tokens | custo n/d (api não informa) | log ${outcome.log.dir}")
+}
+
+fn fail_line(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("erro: $msg")
+    1u8
+}
+
+fn run_task(move task: str, move opts: swarm.CliOptions) -> u8
+  needs { std.sys.Host, std.tasks.Tasks, http.Client }
+{
+    let api_key = swarm.load_api_key() catch {
+        swarm.ConfigError.MissingApiKey => return fail_line("chave de API não encontrada; defina ADAPTION_API_KEY ou ~/.config/adaption/api_key"),
+        std.sys.IoError { .. } => return fail_line("falha ao ler ~/.config/adaption/api_key"),
+        std.Malformed { .. } => return fail_line("~/.config/adaption/api_key não é texto válido"),
+    }
+    let base_url = swarm.load_base_url()
+
+    if swarm.is_local_proxy(base_url) {
+        let paths = swarm.default_paths()
+        swarm.ensure_running(paths) catch {
+            std.sys.IoError { .. } => return fail_line("falha de io ao acionar o proxy local"),
+            e => return fail_line("falha no proxy local: ${swarm.ProxyError.detail_str(e)}"),
+        }
+    }
+
+    let log = swarm.RunLog.create("${swarm.swarm_dir()}/runs", swarm.new_run_ids()) catch {
+        std.sys.IoError { .. } => return fail_line("falha ao criar diretório de log"),
+    }
+    let cfg = swarm.EngineConfig {
+        task: task,
+        planner_model: opts.planner_model ?? swarm.DEFAULT_PLANNER_MODEL,
+        synth_model: opts.synth_model ?? swarm.DEFAULT_SYNTH_MODEL,
+        worker_model_override: opts.worker_model,
+        max_workers: opts.max_workers,
+        worker_timeout_s: opts.worker_timeout_s,
+        dry_run: opts.dry_run,
+    }
+    let run_dir = log.dir.clone()
+    let result: std.Result<swarm.RunOutcome, swarm.EngineError> = try {
+        std.Result.Ok(provide { swarm.Provider.Adaption(base_url, api_key) } {
+            swarm.run(cfg, log)?
+        })
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let outcome = match result {
+        .Ok(value) => value,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("erro: execução falhou; veja o log em $run_dir")
+            return match err {
+                swarm.EngineError.AllWorkersFailed { detail } => fail_line(detail),
+                swarm.EngineError.SynthFailed { detail } => fail_line(detail),
+                swarm.EngineError.ReviewFailed { detail } => fail_line(detail),
+                swarm.EngineError.Io { detail } => fail_line(detail),
+                swarm.EngineError.Cancelled { detail } => fail_line(detail),
+            }
+        }
+    }
+
+    if opts.dry_run {
+        print_summary(outcome)
+        if opts.json {
+            let report = json_report(outcome)
+            let encoded = std.json.encode(report)
+            let pretty = std.json.format_pretty(encoded) ?? encoded
+            let code = out_line("$pretty\n")
+            if code != 0u8 { return code }
+        } else {
+            let plan_json = std.json.encode(outcome.plan)
+            let pretty = std.json.format_pretty(plan_json) ?? plan_json
+            let code = out_line("$pretty\n")
+            if code != 0u8 { return code }
+        }
+        return 0u8
+    }
+
+    print_summary(outcome)
+    if opts.json {
+        let report = json_report(outcome)
+        let encoded = std.json.encode(report)
+        let pretty = std.json.format_pretty(encoded) ?? encoded
+        let code = out_line("$pretty\n")
+        if code != 0u8 { return code }
+    } else {
+        let text = outcome.final_text
+        if !text.ends_with("\n") {
+            text.push("\n")
+        }
+        let code = out_line(text)
+        if code != 0u8 { return code }
+    }
+    0u8
+}
+
+fn json_report(move outcome: swarm.RunOutcome) -> JsonReport {
+    JsonReport {
+        plan: outcome.plan,
+        final: outcome.final_text,
+        usage: outcome.usage,
+        session_id: outcome.log.session_id,
+        thread_id: outcome.log.thread_id,
+        run_id: outcome.log.run_id,
+        run_dir: outcome.log.dir,
+    }
+}
+
+fn proxy_start_main() -> u8
+  needs { std.sys.Host, http.Client }
+{
+    let paths = swarm.default_paths()
+    swarm.ensure_running(paths) catch {
+        std.sys.IoError { .. } => return fail_line("falha de io ao acionar o proxy local"),
+        e => return fail_line("falha ao iniciar o proxy: ${swarm.ProxyError.detail_str(e)}"),
+    }
+    std.sys.Stdio.eprintln("proxy local em 127.0.0.1:${swarm.PROXY_PORT}: ok")
+    0u8
+}
+
+fn proxy_stop_main() -> u8
+  needs { std.sys.Host, swarm.Posix }
+{
+    let paths = swarm.default_paths()
+    swarm.stop(paths) catch {
+        std.sys.IoError { .. } => return fail_line("falha de io ao parar o proxy"),
+        swarm.ProxyError.NotRunning => return fail_line("proxy não está registrado (pidfile ausente)"),
+        swarm.ProxyError.BadPidFile => return fail_line("pidfile inválido"),
+        e => return fail_line("falha ao parar o proxy: ${swarm.ProxyError.detail_str(e)}"),
+    }
+    std.sys.Stdio.eprintln("proxy local: parado")
+    0u8
+}
+
+fn proxy_status_main() -> u8
+  needs { std.sys.Host, http.Client }
+{
+    let paths = swarm.default_paths()
+    let st = swarm.status(paths) catch {
+        std.sys.IoError { .. } => return fail_line("falha ao consultar o status do proxy"),
+        std.Malformed { .. } => return fail_line("pidfile não é texto válido"),
+    }
+    match st {
+        swarm.ProxyStatus.Running { pid } => {
+            match pid {
+                std.Option.Some { value } => std.sys.Stdio.eprintln("proxy local: rodando (pid $value, 127.0.0.1:${swarm.PROXY_PORT})"),
+                std.Option.None => std.sys.Stdio.eprintln("proxy local: rodando (127.0.0.1:${swarm.PROXY_PORT})"),
+            }
+            0u8
+        }
+        swarm.ProxyStatus.Stopped => {
+            std.sys.Stdio.eprintln("proxy local: parado")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let req = swarm.parse_cli(std.os.args()) catch {
+        e => {
+            std.sys.Stdio.eprintln("erro: ${swarm.CliError.detail_str(e)}")
+            std.sys.Stdio.eprintln("digite `swarm --help` para o uso")
+            return 2u8
+        }
+    }
+    match req {
+        swarm.CliRequest.Help => print_usage(),
+        swarm.CliRequest.Run { task, from_file, opts } => {
+            let text = if from_file {
+                std.sys.Fs.read_text(task) catch {
+                    std.sys.IoError { .. } => return fail_line("não consegui ler o arquivo '$task'"),
+                    std.Malformed { .. } => return fail_line("arquivo '$task' não é texto válido"),
+                }
+            } else {
+                task
+            }
+            provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 16 }) } {
+                run_task(text, opts)
+            }
+        }
+        swarm.CliRequest.ProxyStart => provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 16 }) } {
+            proxy_start_main()
+        }
+        swarm.CliRequest.ProxyStop => provide { swarm.Posix } {
+            proxy_stop_main()
+        }
+        swarm.CliRequest.ProxyStatus => provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 16 }) } {
+            proxy_status_main()
+        }
+    }
+}

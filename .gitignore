@@ -1,0 +1,25 @@
+# ---- build artifacts ----
+/swarm
+build/
+dist/
+target/
+
+# ---- swarm runtime output ----
+runs/
+*.log
+proxy.log
+*.pid
+proxy.pid
+
+# ---- secrets / credentials ----
+.env
+.env.*
+api_key
+*.key
+
+# ---- python ----
+__pycache__/
+*.pyc
+
+# ---- editor/OS noise ----
+.DS_Store

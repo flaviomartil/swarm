@@ -1,0 +1,17 @@
+/// Pacote swarm: CLI de orquestração multi-worker sobre a API da Adaption Labs,
+/// com proxy local HTTP -> HTTPS (TLS 1.2).
+Package {
+    name: "swarm"
+    version: "0.1.0"
+    entry: "swarm.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi { symbols: ["kill"] }
+}

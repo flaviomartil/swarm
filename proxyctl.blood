@@ -1,0 +1,160 @@
+/// Controle do proxy local (start/stop/status/auto-start) via pidfile e /__health.
+namespace swarm
+
+pub const DEFAULT_BASE_URL: str = "http://127.0.0.1:8787/api/v1"
+pub const PROXY_PORT: u64 = 8787
+pub const HEALTH_URL: str = "http://127.0.0.1:8787/__health"
+pub const SIGTERM: i32 = 15
+
+pub struct ProxyPaths {
+    pub script: str,
+    pub pidfile: str,
+    pub logfile: str,
+}
+
+pub enum ProxyError {
+    Spawn { detail: str },
+    NeverHealthy,
+    NotRunning,
+    BadPidFile,
+}
+
+pub fn ProxyError.detail_str(e: ProxyError) -> str {
+    match e {
+        ProxyError.Spawn { detail } => detail.clone(),
+        ProxyError.NeverHealthy => "proxy não respondeu ao /__health a tempo",
+        ProxyError.NotRunning => "proxy não está rodando",
+        ProxyError.BadPidFile => "pidfile inválido",
+    }
+}
+
+/// Chamada direta ao libc (para encerrar o proxy pelo pidfile).
+extern service swarm.Posix {
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+}
+
+pub fn swarm_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    "$home/.local/share/swarm"
+}
+
+pub fn default_paths() -> ProxyPaths needs { std.sys.Env } {
+    let base = swarm_dir()
+    ProxyPaths {
+        script: "$base/proxy/adaption_proxy.py",
+        pidfile: "$base/proxy.pid",
+        logfile: "$base/proxy/proxy.log",
+    }
+}
+
+/// `true` quando a base URL é o proxy local padrão (auto-start se aplicável).
+pub fn is_local_proxy(base_url: str) -> bool {
+    base_url.starts_with("http://127.0.0.1:$PROXY_PORT")
+}
+
+/// Health check do proxy local; qualquer falha (rede, status, parse) significa "não saudável".
+pub fn health() -> bool needs { http.Client } {
+    let req = http.ClientRequest.get(HEALTH_URL)
+        .with_timeout(http.ClientTimeout { total_ms: 2_000 })
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Request { .. } => return false,
+        http.ClientError.Response { .. } => return false,
+    }
+    resp.status == 200
+}
+
+/// Interpreta o conteúdo do pidfile (vazio/ausente => None).
+pub fn parse_pid(text: str) -> std.Option<u64> {
+    let t = text.trim()
+    if t.is_empty() {
+        return std.Option.None
+    }
+    let n = std.num.parse_u64(t) catch {
+        std.Malformed { .. } => return std.Option.None,
+        std.Overflow { .. } => return std.Option.None,
+    }
+    std.Option.Some { value: n }
+}
+
+/// Inicia o proxy detached e grava o pidfile. Retorna o PID.
+pub fn start(paths: ProxyPaths) -> u32 needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, ProxyError } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, paths.script)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: paths.logfile.clone(), append: true },
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let pid = std.sys.IoChild.pid(child)
+    match std.sys.IoChild.detach(move child) {
+        std.Result.Ok { value } => value,
+        std.Result.Err { error: std.sys.IoDetachError { child, error } } => {
+            child.abort()
+            fail ProxyError.Spawn { detail: "falha ao destacar o processo do proxy" }
+        },
+    }
+    std.sys.write_text(paths.pidfile, "$pid\n")?
+    pid
+}
+
+/// Encerra o proxy: lê o pidfile, envia SIGTERM e zera o pidfile.
+pub fn stop(paths: ProxyPaths) -> u32 needs { swarm.Posix, std.sys.Fs } fails { std.sys.IoError, ProxyError } {
+    if !std.sys.Fs.exists(paths.pidfile)? {
+        fail ProxyError.NotRunning
+    }
+    let text = std.sys.Fs.read_text(paths.pidfile) catch {
+        std.sys.IoError { .. } => fail ProxyError.BadPidFile,
+        std.Malformed { .. } => fail ProxyError.BadPidFile,
+    }
+    let pid = match parse_pid(text) {
+        std.Option.Some { value } => value,
+        std.Option.None => fail ProxyError.BadPidFile,
+    }
+    swarm.Posix.kill(pid.to_i32(), SIGTERM) catch {
+        std.os.Errno { .. } => fail ProxyError.Spawn { detail: "falha ao enviar SIGTERM para o pid $pid" },
+    }
+    std.sys.write_text(paths.pidfile, "")?
+    pid.to_u32()
+}
+
+/// Garante que o proxy local está de pé; se não estiver, inicia e aguarda o /__health.
+pub fn ensure_running(paths: ProxyPaths) -> () needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ProxyError } {
+    if health() {
+        return
+    }
+    let _pid = start(paths)?
+    let timer = std.time.Timer.start()
+    loop {
+        if health() {
+            return
+        }
+        if timer.elapsed_ms() > 5_000 {
+            fail ProxyError.NeverHealthy
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
+@derive(Copy)
+pub enum ProxyStatus {
+    Running { pid: std.Option<u64> },
+    Stopped,
+}
+
+pub fn status(paths: ProxyPaths) -> ProxyStatus needs { http.Client, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let pid = if std.sys.Fs.exists(paths.pidfile)? {
+        let text = std.sys.Fs.read_text(paths.pidfile)?
+        parse_pid(text)
+    } else {
+        std.Option<u64>.None
+    }
+    if health() {
+        ProxyStatus.Running { pid: pid }
+    } else {
+        ProxyStatus.Stopped
+    }
+}

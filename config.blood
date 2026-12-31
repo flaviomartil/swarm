@@ -1,0 +1,35 @@
+/// Carregamento de configuração: base URL e chave de API (nunca impressa nem logada).
+namespace swarm
+
+@derive(Copy)
+pub enum ConfigError {
+    MissingApiKey,
+}
+
+/// `Authorization: Bearer <chave>`. Primeiro `ADAPTION_API_KEY`; se vazia/ausente,
+/// `~/.config/adaption/api_key` (com trim).
+pub fn load_api_key() -> str needs { std.sys.Env, std.sys.Fs } fails { ConfigError, std.sys.IoError, std.Malformed } {
+    if std.sys.Env.var("ADAPTION_API_KEY") is std.Option.Some { value } {
+        let k = value.trim().clone()
+        if !k.is_empty() {
+            return k
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let path = "$home/.config/adaption/api_key"
+    if std.sys.Fs.exists(path)? {
+        let k = std.sys.Fs.read_text(path)?.trim().clone()
+        if !k.is_empty() {
+            return k
+        }
+    }
+    fail ConfigError.MissingApiKey
+}
+
+/// `SWARM_BASE_URL` ou o proxy local padrão.
+pub fn load_base_url() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("SWARM_BASE_URL") {
+        std.Option.Some { value } => if value.trim().is_empty() { swarm.DEFAULT_BASE_URL } else { value },
+        std.Option.None => swarm.DEFAULT_BASE_URL,
+    }
+}

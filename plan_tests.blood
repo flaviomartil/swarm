@@ -1,0 +1,83 @@
+/// Testes de parsing/reparo de JSON do plano (puros, sem rede).
+namespace swarm
+
+test "plano JSON puro é interpretado" {
+    let text = r#"{"complexity": "medium", "workers": [{"role": "analista", "prompt": "analise X", "model": "glm-5.3-flash"}], "review": false, "reason": "ok"}"#
+    let plan = swarm.parse_plan(text, "tarefa original", 6)
+    assert plan.complexity == "medium"
+    assert plan.workers.len() == 1
+    assert plan.workers[0].role == "analista"
+    assert plan.workers[0].prompt == "analise X"
+    assert plan.workers[0].model == "glm-5.3-flash"
+    assert plan.review == false
+    assert plan.fallback == false
+}
+
+test "cerca ```json e texto ao redor são tolerados" {
+    let text = "Aqui está o plano:\n```json\n{\"complexity\": \"simple\", \"workers\": [{\"role\": \"a\", \"prompt\": \"p\", \"model\": \"qwen4-35b-a3b\"}], \"review\": false, \"reason\": \"r\"}\n```\nEspero ter ajudado!"
+    let plan = swarm.parse_plan(text, "tarefa", 6)
+    assert plan.fallback == false
+    assert plan.workers.len() == 1
+    assert plan.workers[0].model == "qwen4-35b-a3b"
+}
+
+test "vírgula sobrando antes de } e ] é removida" {
+    let text = r#"{"complexity": "medium", "workers": [{"role": "a", "prompt": "p", "model": "glm-5.3-flash",},], "review": true, "reason": "r",}"#
+    let plan = swarm.parse_plan(text, "tarefa", 6)
+    assert plan.fallback == false
+    assert plan.workers.len() == 1
+    assert plan.review == true
+}
+
+test "JSON irrecuperável cai no fallback de 1 worker" {
+    let plan = swarm.parse_plan("não é json nenhum", "tarefa original", 6)
+    assert plan.fallback == true
+    assert plan.workers.len() == 1
+    assert plan.workers[0].prompt == "tarefa original"
+    assert plan.workers[0].model == swarm.DEFAULT_WORKER_MODEL
+    assert plan.reason != ""
+}
+
+test "cap de max_workers trunca workers extras" {
+    let text = r#"{"complexity": "complex", "workers": [{"role": "a", "prompt": "1"}, {"role": "b", "prompt": "2"}, {"role": "c", "prompt": "3"}, {"role": "d", "prompt": "4"}], "review": false, "reason": "r"}"#
+    let plan = swarm.parse_plan(text, "tarefa", 2)
+    assert plan.workers.len() == 2
+}
+
+test "modelo ausente ou desconhecido vira deepseek-v4.1-flash-1017" {
+    let text = r#"{"complexity": "simple", "workers": [{"role": "a", "prompt": "p"}, {"role": "b", "prompt": "q", "model": "modelo-inexistente"}], "review": false, "reason": "r"}"#
+    let plan = swarm.parse_plan(text, "tarefa", 6)
+    assert plan.workers[0].model == swarm.DEFAULT_WORKER_MODEL
+    assert plan.workers[1].model == swarm.DEFAULT_WORKER_MODEL
+}
+
+test "role e prompt ausentes ganham padrões" {
+    let text = r#"{"complexity": "simple", "workers": [{"model": "glm-5.3-flash"}], "review": false, "reason": "r"}"#
+    let plan = swarm.parse_plan(text, "tarefa cheia", 6)
+    assert plan.workers[0].role == "worker-1"
+    assert plan.workers[0].prompt == "tarefa cheia"
+}
+
+test "complexity inválida vira medium" {
+    let text = r#"{"complexity": "enormous", "workers": [{"role": "a", "prompt": "p", "model": "glm-5.3-flash"}], "review": false, "reason": "r"}"#
+    let plan = swarm.parse_plan(text, "tarefa", 6)
+    assert plan.complexity == "medium"
+}
+
+test "workers ausente vira 1 worker com a tarefa original" {
+    let text = r#"{"complexity": "simple", "review": false, "reason": "r"}"#
+    let plan = swarm.parse_plan(text, "tarefa base", 6)
+    assert plan.workers.len() == 1
+    assert plan.workers[0].prompt == "tarefa base"
+}
+
+test "swarm.extract_json acha o primeiro objeto" {
+    let got = swarm.extract_json("prefixo {\"a\": 1} sufixo")
+    assert got is std.Option.Some
+}
+
+test "swarm.strip_trailing_commas não toca vírgula dentro de string" {
+    let cleaned = swarm.strip_trailing_commas(r#"{"a": "x,y", "b": [1, 2,], }"#)
+    assert cleaned.contains("x,y")
+    assert !cleaned.contains("2,]")
+}

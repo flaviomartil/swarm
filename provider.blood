@@ -1,0 +1,289 @@
+/// Provider plugável de conclusões (conceito adaptado do t3code: interface Provider
+/// com implementações Adaption (HTTP OpenAI-compatível) e Fake (testes offline)).
+namespace swarm
+
+/// Uso de tokens de uma chamada.
+@derive(std.Json, Copy)
+pub struct Usage {
+    pub prompt_tokens: u64 = 0,
+    pub completion_tokens: u64 = 0,
+    pub total_tokens: u64 = 0,
+}
+
+/// Requisição de conclusão (contrato entre a engine e o provider).
+@derive(std.Json)
+pub struct CompletionRequest {
+    pub model: str,
+    pub prompt: str,
+    pub max_tokens: u64,
+}
+
+/// Resultado de uma conclusão. `content` já aplicou o fallback: se o modelo de
+/// raciocínio devolveu `content` vazio/null, usa `reasoning_content`.
+@derive(std.Json)
+pub struct CompletionResult {
+    pub content: str,
+    pub reasoning: str,
+    pub usage: Usage,
+    pub model: str,
+}
+
+/// Erros do provider; `retryable` classifica o que merece nova tentativa.
+pub enum ProviderError {
+    Transport { detail: str },
+    RateLimited { detail: str },
+    Server { status: u64, detail: str },
+    Http { status: u64, detail: str },
+    BadResponse { detail: str },
+    Cancelled { detail: str },
+}
+
+pub fn ProviderError.retryable(e: ProviderError) -> bool {
+    match e {
+        ProviderError.Transport { .. } => true,
+        ProviderError.RateLimited { .. } => true,
+        ProviderError.Server { .. } => true,
+        ProviderError.Http { .. } => false,
+        ProviderError.BadResponse { .. } => false,
+        ProviderError.Cancelled { .. } => false,
+    }
+}
+
+pub fn ProviderError.detail(e: ProviderError) -> str {
+    match e {
+        ProviderError.Transport { detail } => detail.clone(),
+        ProviderError.RateLimited { detail } => detail.clone(),
+        ProviderError.Server { status, detail } => "http $status: ${detail.clone()}",
+        ProviderError.Http { status, detail } => "http $status: ${detail.clone()}",
+        ProviderError.BadResponse { detail } => detail.clone(),
+        ProviderError.Cancelled { detail } => detail.clone(),
+    }
+}
+
+/// Serviço de conclusão usado pela engine (`needs { swarm.Provider }`).
+pub shareable service Provider {
+    fn complete(req: CompletionRequest) -> CompletionResult fails { ProviderError };
+}
+
+// ---- wire format OpenAI-compatível ----
+
+@derive(std.Json)
+priv struct OutMessage {
+    role: str,
+    content: str,
+}
+
+@derive(std.Json)
+priv struct OutChatRequest {
+    model: str,
+    messages: std.Vec<OutMessage>,
+    max_tokens: u64,
+}
+
+@derive(std.Json)
+priv struct InMessage {
+    content: std.Option<str>,
+    reasoning_content: std.Option<str>,
+}
+
+@derive(std.Json)
+priv struct InChoice {
+    message: InMessage,
+}
+
+@derive(std.Json, Copy)
+priv struct InUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+}
+
+@derive(std.Json)
+priv struct InChatResponse {
+    choices: std.Vec<InChoice>,
+    usage: std.Option<InUsage>,
+}
+
+/// Implementação HTTP contra `{base_url}/chat/completions` (API da Adaption Labs).
+pub layer Provider.Adaption(base_url: str, api_key: str): Provider needs { http.Client } {
+    fn complete(req: CompletionRequest) -> CompletionResult fails { ProviderError } {
+        let out = OutChatRequest {
+            model: req.model.clone(),
+            messages: [OutMessage { role: "user", content: req.prompt.clone() }],
+            max_tokens: req.max_tokens,
+        }
+        let request = http.ClientRequest.post("$base_url/chat/completions")
+        let request = request.with_bearer(api_key) catch {
+            _ => fail swarm.ProviderError.Transport { detail: "header de autorização inválido" },
+        }
+        let request = request
+            .with_json(out)
+            .with_timeout(http.ClientTimeout.streaming())
+        let resp = http.Client.execute(request) catch {
+            http.ClientError.Request { kind, .. } => match kind {
+                http.RequestError.Cancelled => fail ProviderError.Cancelled { detail: "requisição cancelada" },
+                http.RequestError.Timeout => fail ProviderError.Transport { detail: "timeout de transporte" },
+                other => fail ProviderError.Transport { detail: "falha de transporte" },
+            },
+            http.ClientError.Response { status, .. } => if status == 429 {
+                fail ProviderError.RateLimited { detail: "http 429" }
+            } else if status >= 500 {
+                fail ProviderError.Server { status: status.to_u64(), detail: "erro de servidor" }
+            } else {
+                fail ProviderError.Http { status: status.to_u64(), detail: "erro http" }
+            },
+        }
+        let status = resp.status
+        if status < 200 || status >= 300 {
+            if status == 429 {
+                fail ProviderError.RateLimited { detail: "http 429" }
+            }
+            if status >= 500 {
+                fail ProviderError.Server { status: status.to_u64(), detail: "erro de servidor" }
+            }
+            fail ProviderError.Http { status: status.to_u64(), detail: "erro http" }
+        }
+        let body = resp.text() catch {
+            _ => fail ProviderError.BadResponse { detail: "corpo de resposta ilegível" },
+        }
+        let parsed = std.json.decode<InChatResponse>(body) catch {
+            std.json.Bad { .. } => fail ProviderError.BadResponse { detail: "json de resposta inválido" },
+        }
+        let usage = match parsed.usage {
+            std.Option.Some { value } => Usage { prompt_tokens: value.prompt_tokens, completion_tokens: value.completion_tokens, total_tokens: value.total_tokens },
+            std.Option.None => Usage {},
+        }
+        let choice = match parsed.choices.get_view(0u64) {
+            std.Option.Some { value } => value,
+            std.Option.None => fail ProviderError.BadResponse { detail: "resposta sem choices" },
+        }
+        let content = match choice.message.content {
+            std.Option.Some { value } => value.clone(),
+            std.Option.None => "",
+        }
+        let reasoning = match choice.message.reasoning_content {
+            std.Option.Some { value } => value.clone(),
+            std.Option.None => "",
+        }
+        let text = if content.trim().is_empty() { reasoning.clone() } else { content.clone() }
+        if text.trim().is_empty() {
+            fail ProviderError.BadResponse { detail: "resposta vazia (content e reasoning_content)" }
+        }
+        CompletionResult { content: text, reasoning: reasoning, usage: usage, model: req.model.clone() }
+    }
+}
+
+// ---- Fake provider para testes offline ----
+
+/// Uma resposta scriptada do FakeProvider.
+pub enum FakeTurn {
+    Ok { content: str },
+    Reasoning { reasoning: str },
+    Fail { err: ProviderError },
+}
+
+/// Uma entrada do script: resposta para o modelo `model`. Cada modelo tem sua
+/// própria fila, então retries e workers paralelos não interferem entre si.
+pub struct FakeScript {
+    pub model: str,
+    pub turn: FakeTurn,
+}
+
+/// Chamada registrada pelo FakeProvider (para assertivas em testes).
+@derive(std.Json)
+pub struct RecordedCall {
+    pub model: str,
+    pub prompt: str,
+    pub max_tokens: u64,
+}
+
+priv struct FakeState {
+    entries: std.Vec<FakeScript>,
+    cursors: std.Map<str, u64>,
+}
+
+priv fn clone_turn(t: view FakeTurn) -> FakeTurn {
+    match t {
+        FakeTurn.Ok { content } => FakeTurn.Ok { content: content.clone() },
+        FakeTurn.Reasoning { reasoning } => FakeTurn.Reasoning { reasoning: reasoning.clone() },
+        FakeTurn.Fail { err } => FakeTurn.Fail { err: clone_error(err) },
+    }
+}
+
+priv fn clone_error(e: view ProviderError) -> ProviderError {
+    match e {
+        ProviderError.Transport { detail } => ProviderError.Transport { detail: detail.clone() },
+        ProviderError.RateLimited { detail } => ProviderError.RateLimited { detail: detail.clone() },
+        ProviderError.Server { status, detail } => ProviderError.Server { status: status, detail: detail.clone() },
+        ProviderError.Http { status, detail } => ProviderError.Http { status: status, detail: detail.clone() },
+        ProviderError.BadResponse { detail } => ProviderError.BadResponse { detail: detail.clone() },
+        ProviderError.Cancelled { detail } => ProviderError.Cancelled { detail: detail.clone() },
+    }
+}
+
+priv fn fake_usage(prompt: str, content: str) -> Usage {
+    let pt = std.num.max(1u64, prompt.len() / 4u64)
+    let ct = std.num.max(1u64, content.len() / 4u64)
+    Usage { prompt_tokens: pt, completion_tokens: ct, total_tokens: pt + ct }
+}
+
+priv fn new_fake_state(move script: std.Vec<FakeScript>) -> std.sync.Shared<std.sync.Mutex<FakeState>> {
+    std.sync.Shared.new_mutex(FakeState { entries: script, cursors: std.Map.new<str, u64>() })
+}
+
+/// Implementação em memória, sem rede. Para cada chamada, consome a próxima
+/// entrada do script com o mesmo modelo; quando a fila do modelo acaba,
+/// responde "resposta padrão do fake". Registra as chamadas em `calls`.
+pub layer Provider.Fake(move script: std.Vec<FakeScript>, move calls: std.sync.Shared<std.sync.Mutex<std.Vec<RecordedCall>>>): Provider {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = new_fake_state(move script)
+
+    fn complete(req: CompletionRequest) -> CompletionResult fails { ProviderError } {
+        let picked = std.sync.Shared.with_mutex(state, { mut s =>
+            let start: u64 = match s.cursors.get_view(req.model) {
+                std.Option.Some { value } => value,
+                std.Option.None => 0,
+            }
+            let found = std.Option<u64>.None
+            let i = start
+            while i < s.entries.len() {
+                let e = s.entries.get_view(i) ?? break
+                if e.model == req.model {
+                    found = std.Option.Some { value: i }
+                    break
+                }
+                i += 1
+            }
+            let turn: std.Option<FakeTurn> = match found {
+                std.Option.Some { value } => {
+                    s.cursors.insert(req.model.clone(), value + 1)
+                    match s.entries.get_view(value) {
+                        std.Option.Some { value } => std.Option.Some { value: clone_turn(value.turn) },
+                        std.Option.None => std.Option.None,
+                    }
+                }
+                std.Option.None => std.Option.None,
+            }
+            std.sync.Shared.with_mutex(calls, { mut c => c.push(RecordedCall { model: req.model.clone(), prompt: req.prompt.clone(), max_tokens: req.max_tokens }) })
+            turn
+        })
+        match picked {
+            std.Option.Some { value } => match value {
+                FakeTurn.Ok { content } => {
+                    let usage = fake_usage(req.prompt, content)
+                    CompletionResult { content: content, reasoning: "", usage: usage, model: req.model.clone() }
+                }
+                FakeTurn.Reasoning { reasoning } => {
+                    let usage = fake_usage(req.prompt, reasoning)
+                    CompletionResult { content: reasoning.clone(), reasoning: reasoning, usage: usage, model: req.model.clone() }
+                }
+                FakeTurn.Fail { err } => fail err,
+            },
+            std.Option.None => CompletionResult {
+                content: "resposta padrão do fake",
+                reasoning: "",
+                usage: fake_usage(req.prompt, "resposta padrão do fake"),
+                model: req.model.clone(),
+            },
+        }
+    }
+}

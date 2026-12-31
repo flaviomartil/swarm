@@ -1,0 +1,81 @@
+/// Testes de parsing de CLI (puros).
+namespace swarm
+
+test "swarm \"tarefa\"" {
+    let req = swarm.parse_cli(["minha tarefa"])?
+    match req {
+        swarm.CliRequest.Run { task, from_file, opts } => {
+            assert task == "minha tarefa"
+            assert from_file == false
+            assert opts.max_workers == 6
+            assert opts.dry_run == false
+            assert opts.json == false
+            assert opts.worker_timeout_s == 180
+        }
+        _ => assert false,
+    }
+}
+
+test "swarm -f tarefa.md" {
+    let req = swarm.parse_cli(["-f", "tarefa.md"])?
+    match req {
+        swarm.CliRequest.Run { task, from_file, .. } => {
+            assert task == "tarefa.md"
+            assert from_file == true
+        }
+        _ => assert false,
+    }
+}
+
+test "opções longas e forma --flag=valor" {
+    let req = swarm.parse_cli(["--max-workers=3", "--dry-run", "--json", "--worker-timeout", "90", "--planner-model", "glm-5.2", "--worker-model", "glm-5.3-flash", "--synth-model=qwen3.5-397b", "tarefa"])?
+    match req {
+        swarm.CliRequest.Run { task, opts, .. } => {
+            assert task == "tarefa"
+            assert opts.max_workers == 3
+            assert opts.dry_run == true
+            assert opts.json == true
+            assert opts.worker_timeout_s == 90
+            assert opts.planner_model is std.Option.Some
+            assert opts.worker_model is std.Option.Some
+            assert opts.synth_model is std.Option.Some
+        }
+        _ => assert false,
+    }
+}
+
+test "swarm proxy start|stop|status" {
+    assert swarm.parse_cli(["proxy", "start"])? is swarm.CliRequest.ProxyStart
+    assert swarm.parse_cli(["proxy", "stop"])? is swarm.CliRequest.ProxyStop
+    assert swarm.parse_cli(["proxy", "status"])? is swarm.CliRequest.ProxyStatus
+}
+
+test "swarm -h" {
+    assert swarm.parse_cli(["-h"])? is swarm.CliRequest.Help
+    assert swarm.parse_cli(["--help"])? is swarm.CliRequest.Help
+}
+
+test "flag desconhecida falha" {
+    let res: std.Result<swarm.CliRequest, swarm.CliError> = try swarm.parse_cli(["--nope", "x"])
+    assert res is std.Result.Err
+}
+
+test "número inválido falha" {
+    let res: std.Result<swarm.CliRequest, swarm.CliError> = try swarm.parse_cli(["--max-workers", "abc", "x"])
+    assert res is std.Result.Err
+}
+
+test "duas tarefas posicionais falham" {
+    let res: std.Result<swarm.CliRequest, swarm.CliError> = try swarm.parse_cli(["uma", "duas"])
+    assert res is std.Result.Err
+}
+
+test "tarefa ausente falha" {
+    let res: std.Result<swarm.CliRequest, swarm.CliError> = try swarm.parse_cli([])
+    assert res is std.Result.Err
+}
+
+test "valor ausente falha" {
+    let res: std.Result<swarm.CliRequest, swarm.CliError> = try swarm.parse_cli(["--max-workers"])
+    assert res is std.Result.Err
+}

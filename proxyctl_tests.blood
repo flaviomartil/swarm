@@ -1,0 +1,15 @@
+/// Testes do controle do proxy local (partes puras; o ciclo de vida real é validado via CLI).
+namespace swarm
+
+test "parse_pid interpreta pidfile" {
+    assert swarm.parse_pid("1234\n") is std.Option.Some
+    assert swarm.parse_pid("") is std.Option.None
+    assert swarm.parse_pid("   ") is std.Option.None
+    assert swarm.parse_pid("não-numérico") is std.Option.None
+}
+
+test "is_local_proxy reconhece o proxy padrão" {
+    assert swarm.is_local_proxy("http://127.0.0.1:8787/api/v1")
+    assert !swarm.is_local_proxy("https://api.prod.adaptionlabs.ai/api/v1")
+    assert !swarm.is_local_proxy("http://127.0.0.1:9999/api/v1")
+}

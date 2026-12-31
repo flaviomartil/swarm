@@ -1,0 +1,13 @@
+[Unit]
+Description=swarm local proxy (HTTP loopback -> Adaption Labs TLS 1.2)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/swarm/proxy/adaption_proxy.py
+Restart=on-failure
+RestartSec=2
+# O proxy e opcional: o CLI `swarm` tambem o inicia sob demanda.
+
+[Install]
+WantedBy=default.target

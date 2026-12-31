@@ -1,0 +1,170 @@
+/// Parsing de CLI (função pura, testável): `swarm "tarefa"`, `swarm -f arquivo.md`,
+/// `swarm proxy start|stop|status` e as opções.
+namespace swarm
+
+pub enum CliRequest {
+    Run { task: str, from_file: bool, opts: CliOptions },
+    ProxyStart,
+    ProxyStop,
+    ProxyStatus,
+    Help,
+}
+
+pub enum CliError {
+    MissingTask,
+    MultipleTasks { extra: str },
+    MissingValue { flag: str },
+    UnknownFlag { flag: str },
+    InvalidNumber { flag: str, value: str },
+    UnknownProxyAction { action: str },
+}
+
+pub fn CliError.detail_str(e: CliError) -> str {
+    match e {
+        CliError.MissingTask => "faltou a tarefa (ex.: swarm \"sua tarefa\")",
+        CliError.MultipleTasks { extra } => "mais de uma tarefa: '$extra'",
+        CliError.MissingValue { flag } => "opção '$flag' precisa de um valor",
+        CliError.UnknownFlag { flag } => "opção desconhecida: '$flag'",
+        CliError.InvalidNumber { flag, value } => "valor inválido para '$flag': '$value'",
+        CliError.UnknownProxyAction { action } => "ação de proxy desconhecida: '$action' (use start|stop|status)",
+    }
+}
+
+pub struct CliOptions {
+    pub max_workers: u64 = 6,
+    pub dry_run: bool = false,
+    pub json: bool = false,
+    pub planner_model: std.Option<str> = .None,
+    pub worker_model: std.Option<str> = .None,
+    pub synth_model: std.Option<str> = .None,
+    pub worker_timeout_s: u64 = 180,
+}
+
+pub const USAGE: str = """
+swarm - orquestrador multi-worker para a API da Adaption Labs
+
+Uso:
+  swarm "tarefa"                 executa uma tarefa (descreva entre aspas)
+  swarm -f tarefa.md             lê a tarefa de um arquivo
+  swarm proxy start              inicia o proxy local (127.0.0.1:8787)
+  swarm proxy stop               encerra o proxy local
+  swarm proxy status             verifica se o proxy local está de pé
+  swarm -h | --help              esta ajuda
+
+Opções:
+  --max-workers N                máximo de workers (padrão 6)
+  --dry-run                      roda só o planejador e exibe o plano
+  --json                         stdout apenas com JSON (plano, resposta, uso, ids, log)
+  --planner-model MODELO         override do modelo do planejador (padrão glm-5.2)
+  --worker-model MODELO          força este modelo em todos os workers
+  --synth-model MODELO           override do modelo do sintetizador (padrão glm-5.2)
+  --worker-timeout N             timeout por worker em segundos (padrão 180)
+
+Autenticação: env ADAPTION_API_KEY ou ~/.config/adaption/api_key.
+Proxy local:   SWARM_BASE_URL (padrão http://127.0.0.1:8787/api/v1).
+"""
+
+priv fn split_flag(arg: str) -> (str, std.Option<str>) {
+    let pos = arg.find("=") catch {
+        std.NotFound => return (arg.clone(), std.Option.None),
+    }
+    (arg[0..pos].clone(), std.Option.Some { value: arg[pos + 1u64..arg.len()].clone() })
+}
+
+priv fn flag_value(args: std.Vec<str>, i: u64, inline: std.Option<str>, flag: str) -> (str, u64) fails { CliError } {
+    match inline {
+        std.Option.Some { value } => (value.clone(), i),
+        std.Option.None => {
+            let j = i + 1u64
+            if j >= args.len() {
+                fail CliError.MissingValue { flag: flag.clone() }
+            }
+            (args[j].clone(), j)
+        }
+    }
+}
+
+priv fn parse_u64_flag(flag: str, move value: str) -> u64 fails { CliError } {
+    std.num.parse_u64(value) catch {
+        std.Malformed { .. } => fail CliError.InvalidNumber { flag: flag.clone(), value: value },
+        std.Overflow { .. } => fail CliError.InvalidNumber { flag: flag.clone(), value: value },
+    }
+}
+
+pub fn parse_cli(args: std.Vec<str>) -> CliRequest fails { CliError } {
+    let opts = CliOptions {}
+    let task = std.Option<str>.None
+    let from_file = false
+    let i = 0u64 // std.os.args() não inclui o nome do programa
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return CliRequest.Help
+        }
+        if a == "proxy" && i == 0u64 {
+            let j = i + 1u64
+            if j >= args.len() {
+                fail CliError.MissingValue { flag: "proxy" }
+            }
+            let action = args[j].clone()
+            if action == "start" {
+                return CliRequest.ProxyStart
+            }
+            if action == "stop" {
+                return CliRequest.ProxyStop
+            }
+            if action == "status" {
+                return CliRequest.ProxyStatus
+            }
+            fail CliError.UnknownProxyAction { action: action }
+        }
+        if a.starts_with("--") {
+            let (flag, inline) = split_flag(a)
+            if flag == "--max-workers" {
+                let (v, used) = flag_value(args, i, inline, flag)?
+                opts.max_workers = parse_u64_flag(flag, v)?
+                i = used
+            } else if flag == "--worker-timeout" {
+                let (v, used) = flag_value(args, i, inline, flag)?
+                opts.worker_timeout_s = parse_u64_flag(flag, v)?
+                i = used
+            } else if flag == "--planner-model" {
+                let (v, used) = flag_value(args, i, inline, flag)?
+                opts.planner_model = std.Option.Some { value: v }
+                i = used
+            } else if flag == "--worker-model" {
+                let (v, used) = flag_value(args, i, inline, flag)?
+                opts.worker_model = std.Option.Some { value: v }
+                i = used
+            } else if flag == "--synth-model" {
+                let (v, used) = flag_value(args, i, inline, flag)?
+                opts.synth_model = std.Option.Some { value: v }
+                i = used
+            } else if flag == "--dry-run" {
+                opts.dry_run = true
+            } else if flag == "--json" {
+                opts.json = true
+            } else {
+                fail CliError.UnknownFlag { flag: a }
+            }
+        } else if a == "-f" || a == "--file" {
+            let (v, used) = flag_value(args, i, std.Option.None, a)?
+            task = std.Option.Some { value: v }
+            from_file = true
+            i = used
+        } else if a.starts_with("-") && a != "-" {
+            fail CliError.UnknownFlag { flag: a }
+        } else {
+            if task is std.Option.Some {
+                fail CliError.MultipleTasks { extra: a }
+            }
+            task = std.Option.Some { value: a }
+        }
+        i += 1
+    }
+    let t = match task {
+        std.Option.Some { value } => value,
+        std.Option.None => fail CliError.MissingTask,
+    }
+    CliRequest.Run { task: t, from_file: from_file, opts: opts }
+}

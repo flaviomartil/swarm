@@ -1,0 +1,202 @@
+/// Plano de execução: contratos, extração/reparo de JSON e normalização.
+namespace swarm
+
+/// Plano validado produzido pelo planejador.
+@derive(std.Json)
+pub struct Plan {
+    pub complexity: str,
+    pub workers: std.Vec<WorkerSpec>,
+    pub review: bool,
+    pub reason: str,
+    pub fallback: bool = false,
+}
+
+/// Especificação de um worker.
+@derive(std.Json)
+pub struct WorkerSpec {
+    pub role: str,
+    pub prompt: str,
+    pub model: str,
+}
+
+@derive(std.Json)
+priv struct RawPlan {
+    complexity: std.Option<str>,
+    workers: std.Option<std.Vec<RawWorker>>,
+    review: std.Option<bool>,
+    reason: std.Option<str>,
+}
+
+@derive(std.Json)
+priv struct RawWorker {
+    role: std.Option<str>,
+    prompt: std.Option<str>,
+    model: std.Option<str>,
+}
+
+/// Modelos confirmados em `GET /models` nesta build da Adaption Labs.
+pub fn known_models() -> std.Vec<str> {
+    let v = std.Vec.new<str>()
+    v.push("gemma-4-26b-a4b-it")
+    v.push("gemma-4-31b-it")
+    v.push("glm-5.3-flash")
+    v.push("glm-5.2")
+    v.push("qwen3.5-397b")
+    v.push("qwen-SEA-LION-v5-397b-a17b-plus")
+    v.push("nemotron-SEA-LION-v4.8-120b-a12b")
+    v.push("qwen4-35b-a3b")
+    v.push("deepseek-v4.1-flash-1017")
+    v
+}
+
+pub const DEFAULT_PLANNER_MODEL: str = "glm-5.2"
+pub const DEFAULT_SYNTH_MODEL: str = "glm-5.2"
+pub const DEFAULT_WORKER_MODEL: str = "deepseek-v4.1-flash-1017"
+
+pub fn is_known_model(model: str) -> bool {
+    known_models().contains(model)
+}
+
+/// Extrai o primeiro objeto JSON de `text`, tolerando cercas ```json e texto em volta.
+pub fn extract_json(text: str) -> std.Option<str> {
+    let start: u64 = text.find("{") catch {
+        std.NotFound => return std.Option.None,
+    }
+    let end = text.len()
+    let i = end
+    while i > start {
+        i -= 1
+        if text.byte(i) == 125u8 {
+            return std.Option.Some { value: text[start..i + 1u64].clone() }
+        }
+    }
+    std.Option.None
+}
+
+priv fn next_non_space(json: str, from: u64) -> u64 {
+    let j = from
+    while j < json.len() {
+        let c = json.byte(j)
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 {
+            return j
+        }
+        j += 1
+    }
+    j
+}
+
+/// Remove vírgulas sobrando antes de `}` ou `]` (fora de strings).
+pub fn strip_trailing_commas(json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(json.len() + 1u64)
+    let in_string = false
+    let escaped = false
+    let i = 0u64
+    while i < json.len() {
+        let c = json.byte(i)
+        if in_string {
+            out.push_byte(c)
+            if escaped {
+                escaped = false
+            } else if c == 92u8 {
+                escaped = true
+            } else if c == 34u8 {
+                in_string = false
+            }
+        } else if c == 34u8 {
+            in_string = true
+            out.push_byte(c)
+        } else if c == 44u8 {
+            let j = next_non_space(json, i + 1u64)
+            if j < json.len() && (json.byte(j) == 125u8 || json.byte(j) == 93u8) {
+                // vírgula sobrando: remove
+            } else {
+                out.push_byte(c)
+            }
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed => json,
+    }
+}
+
+/// Plano de fallback: 1 worker com a tarefa original.
+pub fn fallback_plan(task: str, reason: str) -> Plan {
+    Plan {
+        complexity: "simple",
+        workers: [WorkerSpec { role: "worker-1", prompt: task.clone(), model: DEFAULT_WORKER_MODEL }],
+        review: false,
+        reason: reason.clone(),
+        fallback: true,
+    }
+}
+
+fn normalize_plan(raw: RawPlan, task: str, max_workers: u64) -> Plan {
+    let cap = std.num.max(max_workers, 1u64)
+    let specs = std.Vec.new<WorkerSpec>()
+    let raw_workers = raw.workers ?? std.Vec.new<RawWorker>()
+    let n = std.num.min(raw_workers.len(), cap)
+    let i = 0u64
+    while i < n {
+        let w = match raw_workers.get_view(i) {
+            std.Option.Some { value } => value,
+            std.Option.None => break,
+        }
+        let role_default = "worker-${i + 1u64}"
+        let role_raw = match w.role {
+            std.Option.Some { value } => value.clone(),
+            std.Option.None => "",
+        }
+        let role = if role_raw.trim().is_empty() { role_default } else { role_raw }
+        let prompt_raw = match w.prompt {
+            std.Option.Some { value } => value.clone(),
+            std.Option.None => "",
+        }
+        let prompt = if prompt_raw.trim().is_empty() { task } else { prompt_raw }
+        let model = match w.model {
+            std.Option.Some { value } => if is_known_model(value) { value.clone() } else { DEFAULT_WORKER_MODEL },
+            std.Option.None => DEFAULT_WORKER_MODEL,
+        }
+        specs.push(WorkerSpec { role: role, prompt: prompt, model: model })
+        i += 1
+    }
+    if specs.is_empty() {
+        specs.push(WorkerSpec { role: "worker-1", prompt: task.clone(), model: DEFAULT_WORKER_MODEL })
+    }
+    let complexity_raw = match raw.complexity {
+        std.Option.Some { value } => value.clone(),
+        std.Option.None => "medium",
+    }
+    let complexity = if complexity_raw == "simple" || complexity_raw == "medium" || complexity_raw == "complex" {
+        complexity_raw
+    } else {
+        "medium"
+    }
+    let reason = match raw.reason {
+        std.Option.Some { value } => value.clone(),
+        std.Option.None => "",
+    }
+    Plan {
+        complexity: complexity,
+        workers: specs,
+        review: raw.review ?? false,
+        reason: reason,
+        fallback: false,
+    }
+}
+
+/// Interpreta a saída do planejador. Nunca falha: JSON ausente ou irrecuperável
+/// produz plano fallback de 1 worker com a tarefa original.
+pub fn parse_plan(text: str, task: str, max_workers: u64) -> Plan {
+    let candidate = match extract_json(text) {
+        std.Option.Some { value } => value,
+        std.Option.None => return fallback_plan(task, "planner não devolveu JSON; usando plano fallback"),
+    }
+    let cleaned = strip_trailing_commas(candidate)
+    let raw = std.json.decode<RawPlan>(cleaned) catch {
+        std.json.Bad { .. } => return fallback_plan(task, "JSON do planner irrecuperável; usando plano fallback"),
+    }
+    normalize_plan(raw, task, max_workers)
+}

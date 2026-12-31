@@ -1,0 +1,73 @@
+/// Construção de prompts (funções puras, sem serviços).
+namespace swarm
+
+/// Prompt do planejador: analisa a tarefa e devolve o JSON do plano.
+pub fn planner_prompt(task: str) -> str {
+    """
+Você é o planejador de um sistema multi-agente (swarm). Analise a tarefa do usuário e proponha um plano de execução com workers especializados.
+
+Regras:
+- Tarefa simples => exatamente 1 worker, sem revisão.
+- Tarefa média => 2 a 4 workers.
+- Tarefa complexa => 4 a 8 workers, com revisão crítica (review: true) quando o custo de um erro justificar a revisão.
+- Atribua a cada worker um modelo rápido e barato da lista: deepseek-v4.1-flash-1017, glm-5.3-flash, qwen4-35b-a3b.
+- Responda APENAS com o JSON do plano (sem texto fora do JSON).
+
+Formato obrigatório:
+{"complexity": "simple|medium|complex", "workers": [{"role": "papel do worker", "prompt": "instrução específica do worker", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "por que este plano"}
+
+Tarefa do usuário:
+$task
+"""
+}
+
+/// Prompt de um worker.
+pub fn worker_prompt(role: str, instruction: str, task: str) -> str {
+    """
+Você é um worker do swarm especializado em: $role.
+
+Tarefa geral do usuário:
+$task
+
+Sua missão específica:
+$instruction
+
+Entregue apenas o resultado da sua missão, de forma direta e completa, no idioma da tarefa.
+"""
+}
+
+/// Prompt do sintetizador.
+pub fn synth_prompt(task: str, parts: std.Vec<str>) -> str {
+    let combined = std.Vec.new<str>()
+    let i = 0u64
+    while i < parts.len() {
+        combined.push("## Parte ${i + 1u64}\n${parts[i]}")
+        i += 1
+    }
+    """
+Você é o sintetizador do swarm. Combine as saídas dos workers numa resposta final única, coerente e completa, no idioma da tarefa. Resolva contradições, remova redundâncias e mantenha o essencial.
+
+Tarefa do usuário:
+$task
+
+Saídas dos workers:
+${std.text.join(combined, "\n\n")}
+
+Responda apenas com a resposta final.
+"""
+}
+
+/// Prompt da rodada de revisão crítica.
+pub fn review_prompt(task: str, draft: str) -> str {
+    """
+Você é o revisor crítico do swarm. Analise o rascunho da resposta final, aponte e corrija lacunas, erros e fraquezas, e produza a versão revisada.
+
+Tarefa do usuário:
+$task
+
+Rascunho:
+$draft
+
+Responda apenas com a resposta final revisada.
+"""
+}

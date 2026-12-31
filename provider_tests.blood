@@ -1,0 +1,82 @@
+/// Testes do provider: FakeProvider offline e fallback content/reasoning do Adaption via stub HTTP.
+namespace swarm
+
+test "fake registra chamadas e consome o script por modelo" {
+    let calls = std.sync.Shared.new_mutex<std.Vec<swarm.RecordedCall>>([])
+    defer std.sync.Shared.release_mutex(move calls)
+    let script = std.Vec.new<swarm.FakeScript>()
+    script.push(swarm.FakeScript { model: "m1", turn: swarm.FakeTurn.Ok { content: "resposta A" } })
+    let handle = calls.share()
+    provide { swarm.Provider.Fake(move script, move handle) } {
+        let r1 = swarm.Provider.complete(swarm.CompletionRequest { model: "m1", prompt: "p1", max_tokens: 10 })?
+        assert r1.content == "resposta A"
+        let r2 = swarm.Provider.complete(swarm.CompletionRequest { model: "m2", prompt: "p2", max_tokens: 10 })?
+        assert r2.content == "resposta padrão do fake"
+        let r3 = swarm.Provider.complete(swarm.CompletionRequest { model: "m1", prompt: "p3", max_tokens: 10 })?
+        assert r3.content == "resposta padrão do fake"
+    }
+    let n = std.sync.Shared.with_mutex(calls, { c => c.len() })
+    assert n == 3
+}
+
+test "fake devolve erro scriptado" {
+    let calls = std.sync.Shared.new_mutex<std.Vec<swarm.RecordedCall>>([])
+    defer std.sync.Shared.release_mutex(move calls)
+    let script = std.Vec.new<swarm.FakeScript>()
+    script.push(swarm.FakeScript { model: "m", turn: swarm.FakeTurn.Fail { err: swarm.ProviderError.RateLimited { detail: "429" } } })
+    let handle = calls.share()
+    provide { swarm.Provider.Fake(move script, move handle) } {
+        let res: std.Result<swarm.CompletionResult, swarm.ProviderError> = try swarm.Provider.complete(swarm.CompletionRequest { model: "m", prompt: "p", max_tokens: 10 })
+        assert res is std.Result.Err
+    }
+}
+
+test "adaption usa reasoning_content quando content é null" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/v1/chat/completions", 200, r#"{"choices": [{"message": {"content": null, "reasoning_content": "pensamento completo"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}"#)
+        provide { swarm.Provider.Adaption("http://local/api/v1", "chave-falsa") } {
+            let res = swarm.Provider.complete(swarm.CompletionRequest { model: "glm-5.3-flash", prompt: "oi", max_tokens: 100 })?
+            assert res.content == "pensamento completo"
+            assert res.reasoning == "pensamento completo"
+            assert res.usage.total_tokens == 15
+            assert res.usage.prompt_tokens == 10
+        }
+    }
+}
+
+test "adaption prefere content não vazio e tolera reasoning ausente" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/v1/chat/completions", 200, r#"{"choices": [{"message": {"content": "resposta direta", "reasoning_content": "rascunho"}}], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}}"#)
+        provide { swarm.Provider.Adaption("http://local/api/v1", "chave-falsa") } {
+            let res = swarm.Provider.complete(swarm.CompletionRequest { model: "m", prompt: "oi", max_tokens: 100 })?
+            assert res.content == "resposta direta"
+            assert res.reasoning == "rascunho"
+        }
+    }
+}
+
+test "adaption trata http 429 como RateLimited" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/v1/chat/completions", 429, r#"{"error": "rate limit"}"#)
+        provide { swarm.Provider.Adaption("http://local/api/v1", "chave-falsa") } {
+            let res: std.Result<swarm.CompletionResult, swarm.ProviderError> = try swarm.Provider.complete(swarm.CompletionRequest { model: "m", prompt: "oi", max_tokens: 100 })
+            match res {
+                std.Result.Err(swarm.ProviderError.RateLimited { .. }) => assert true,
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "adaption trata resposta sem content nem reasoning como BadResponse" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/v1/chat/completions", 200, r#"{"choices": [{"message": {"content": null}}], "usage": null}"#)
+        provide { swarm.Provider.Adaption("http://local/api/v1", "chave-falsa") } {
+            let res: std.Result<swarm.CompletionResult, swarm.ProviderError> = try swarm.Provider.complete(swarm.CompletionRequest { model: "m", prompt: "oi", max_tokens: 100 })
+            match res {
+                std.Result.Err(swarm.ProviderError.BadResponse { .. }) => assert true,
+                _ => assert false,
+            }
+        }
+    }
+}
