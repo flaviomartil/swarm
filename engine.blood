@@ -49,6 +49,19 @@ fn io_failed(move context: str) -> EngineError {
     EngineError.Io { detail: context }
 }
 
+/// Regrava o modelo de todos os workers do plano com o `--worker-model` explícito,
+/// para que `plan.json` e o `--dry-run` mostrem o modelo que efetivamente rodaria.
+fn override_plan_workers(move plan: swarm.Plan, model: str) -> swarm.Plan {
+    let workers = std.Vec.new<swarm.WorkerSpec>()
+    let i = 0u64
+    while i < plan.workers.len() {
+        let w = plan.workers.get_view(i) ?? break
+        workers.push(swarm.WorkerSpec { role: w.role.clone(), prompt: w.prompt.clone(), model: model.clone() })
+        i += 1
+    }
+    swarm.Plan { complexity: plan.complexity.clone(), workers: workers, review: plan.review, reason: plan.reason.clone(), fallback: plan.fallback }
+}
+
 /// Uma chamada ao provider com retry exponencial (até `cfg.retry_attempts` tentativas)
 /// em 429, 5xx, timeouts e erros de transporte. Devolve o resultado e o uso da
 /// chamada (com o número de tentativas); falhas não devolvem uso.
@@ -167,6 +180,10 @@ pub fn run(cfg: EngineConfig, move log: swarm.RunLog) -> RunOutcome
             let usage = swarm.CallUsage { stage: "planner", model: cfg.planner_model.clone(), prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, attempts: 0, duration_ms: 0, cost: .None }
             (fb, usage)
         }
+    }
+    let plan = match cfg.worker_model_override {
+        std.Option.Some { value } => override_plan_workers(plan, value.clone()),
+        std.Option.None => plan,
     }
     usage_calls.push(planner_usage)
     swarm.RunLog.write_plan(log, plan) catch {

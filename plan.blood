@@ -53,6 +53,13 @@ pub const DEFAULT_PLANNER_MODEL: str = "glm-5.2"
 pub const DEFAULT_SYNTH_MODEL: str = "glm-5.2"
 pub const DEFAULT_WORKER_MODEL: str = "deepseek-v4.1-flash-1017"
 
+/// glm-5.3-flash saiu da lista de modelos de worker sugeridos pelo planejador
+/// (estourou o timeout de 180s no teste real): plano vindo do planner com esse
+/// modelo é normalizado para o worker padrão. O uso explícito via
+/// `--worker-model glm-5.3-flash` continua válido, pois o override não passa
+/// por esta normalização.
+pub const RETIRED_WORKER_MODEL: str = "glm-5.3-flash"
+
 pub fn is_known_model(model: str) -> bool {
     known_models().contains(model)
 }
@@ -156,7 +163,7 @@ fn normalize_plan(raw: RawPlan, task: str, max_workers: u64) -> Plan {
         }
         let prompt = if prompt_raw.trim().is_empty() { task } else { prompt_raw }
         let model = match w.model {
-            std.Option.Some { value } => if is_known_model(value) { value.clone() } else { DEFAULT_WORKER_MODEL },
+            std.Option.Some { value } => if is_known_model(value) && value != RETIRED_WORKER_MODEL { value.clone() } else { DEFAULT_WORKER_MODEL },
             std.Option.None => DEFAULT_WORKER_MODEL,
         }
         specs.push(WorkerSpec { role: role, prompt: prompt, model: model })

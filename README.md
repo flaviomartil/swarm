@@ -37,14 +37,17 @@ flowchart TD
 
 1. **Planner** (default model `glm-5.2`, 8,000 max tokens) analyses the task and returns
    a JSON plan: `complexity`, a list of `workers` (`role`, `prompt`, `model`) and whether
-   a `review` pass is warranted. The parser is deliberately tolerant — it extracts the
-   first `{...}` block, strips ```` ```json ```` fences and trailing commas — and then
-   normalizes the result: unknown or missing models fall back to
-   `deepseek-v4.1-flash-1017`, missing roles become `worker-N`, missing prompts fall back
-   to the original task, and the worker count is capped at `--max-workers`. If the
-   planner's JSON is unrecoverable (or the planner itself fails after retries), a
-   **fallback plan** with a single worker carrying the original task is used, flagged as
-   such in the plan and the event log.
+   a `review` pass is warranted. The planner assigns each worker a fast, cheap model from
+   `deepseek-v4.1-flash-1017` and `qwen4-35b-a3b`. The parser is deliberately tolerant —
+   it extracts the first `{...}` block, strips ```` ```json ```` fences and trailing
+   commas — and then normalizes the result: unknown or missing models fall back to
+   `deepseek-v4.1-flash-1017`, as does `glm-5.3-flash` when picked by the planner (it was
+   removed from the defaults after hitting the 180 s worker timeout in the test run, and
+   remains available via `--worker-model glm-5.3-flash`), missing roles become `worker-N`,
+   missing prompts fall back to the original task, and the worker count is capped at
+   `--max-workers`. If the planner's JSON is unrecoverable (or the planner itself fails
+   after retries), a **fallback plan** with a single worker carrying the original task is
+   used, flagged as such in the plan and the event log.
 2. **Workers** run concurrently under structured concurrency (`std.tasks.for_n_bounded`),
    each with its own timeout (default 180 s), 16,000 max tokens, and exponential-backoff
    retries (4 attempts) on HTTP 429, 5xx, timeouts and transport errors. One worker
@@ -123,7 +126,7 @@ git clone https://github.com/flaviomartil/swarm.git
 cd swarm
 blood pkg lock   # only needed if package.lock is missing or you changed package.blood
 blood check      # types / ownership checks
-blood test       # 40 offline tests, no network required
+blood test       # 43 offline tests, no network required
 ./install.sh     # builds the release binary and installs the proxy
 ```
 
@@ -153,7 +156,7 @@ swarm -h | --help                show usage
 | `--max-workers N` | `6` | Maximum number of parallel workers |
 | `--worker-timeout N` | `180` | Per-worker timeout in seconds |
 | `--planner-model M` | `glm-5.2` | Model used by the planner |
-| `--worker-model M` | — | Force this model on every worker |
+| `--worker-model M` | — | Force this model on every worker (only way to run workers on `glm-5.3-flash`) |
 | `--synth-model M` | `glm-5.2` | Model used by the synthesizer |
 | `--dry-run` | off | Run only the planner and print the plan |
 | `--json` | off | Print only JSON on stdout (plan, answer, usage, ids, log dir) |
@@ -267,6 +270,11 @@ combined the two successful outputs and the final answer recommended a **distrib
 cache backed by Redis**. This is the resilience model in action: partial worker failure
 degrades the answer, it doesn't kill the run.
 
+> **Note:** this run predates a defaults change — the `glm-5.3-flash` worker above hit
+> the 180 s worker timeout, so `glm-5.3-flash` was removed from the default worker
+> models and the planner now recommends only `deepseek-v4.1-flash-1017` and
+> `qwen4-35b-a3b`. It remains available for workers via `--worker-model glm-5.3-flash`.
+
 ## Limitations
 
 - **No token streaming.** Response bodies are read whole per call; the proxy streams to
@@ -287,7 +295,9 @@ degrades the answer, it doesn't kill the run.
 blood test
 ```
 
-**40/40 tests pass, fully offline**: planner JSON parsing and repair, the
+**43/43 tests pass, fully offline**: planner JSON parsing and repair, worker-model
+normalization (`glm-5.3-flash` from the planner falls back to the default; explicit
+`--worker-model` overrides win, including in dry-run), the
 `content` → `reasoning_content` fallback (via an HTTP stub), worker capping, complete
 engine flows with the `FakeProvider` (simple, multi-worker, review, retries, failures,
 dry-run), `events.jsonl` verification, CLI parsing and the log/proxy utilities.
@@ -315,7 +325,7 @@ sumir, basta apontar `SWARM_BASE_URL` para `https://api.prod.adaptionlabs.ai/api
 
 Para compilar e instalar: instale o Blood 0.0.28
 (`curl -fsSL https://blood-lang.org/install.sh | sh`), depois `blood check`, `blood test`
-(40/40, offline) e `./install.sh`, que compila com
+(43/43, offline) e `./install.sh`, que compila com
 `blood build --release swarm.main -o ~/.local/bin/swarm` e instala o proxy em
 `~/.local/share/swarm/proxy/`. Autenticação via `ADAPTION_API_KEY` ou
 `~/.config/adaption/api_key`. Licença MIT.

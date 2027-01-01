@@ -69,11 +69,11 @@ test "tarefa multi-worker: workers em paralelo + síntese" {
         defer { tmp.close() ?? () }
         let calls = new_calls()
         defer std.sync.Shared.release_mutex(move calls)
-        let plan_json = r#"{"complexity": "complex", "workers": [{"role": "alfa", "prompt": "faça A", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "prompt": "faça B", "model": "glm-5.3-flash"}], "review": false, "reason": "dois ângulos"}"#
+        let plan_json = r#"{"complexity": "complex", "workers": [{"role": "alfa", "prompt": "faça A", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "prompt": "faça B", "model": "qwen4-35b-a3b"}], "review": false, "reason": "dois ângulos"}"#
         let script = std.Vec.new<swarm.FakeScript>()
         push_ok(mut script, "glm-5.2", plan_json)
         push_ok(mut script, "deepseek-v4.1-flash-1017", "saída A")
-        push_ok(mut script, "glm-5.3-flash", "saída B")
+        push_ok(mut script, "qwen4-35b-a3b", "saída B")
         push_ok(mut script, "glm-5.2", "síntese final")
         let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
         let outcome = provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
@@ -194,23 +194,71 @@ test "dry-run grava plano e não chama workers" {
     }
 }
 
+test "dry-run normaliza glm-5.3-flash do planejador para o worker padrão" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let calls = new_calls()
+        defer std.sync.Shared.release_mutex(move calls)
+        let plan_json = r#"{"complexity": "simple", "workers": [{"role": "unico", "prompt": "X", "model": "glm-5.3-flash"}], "review": false, "reason": "r"}"#
+        let script = std.Vec.new<swarm.FakeScript>()
+        push_ok(mut script, "glm-5.2", plan_json)
+        let mut_cfg = test_cfg("tarefa")
+        mut_cfg.dry_run = true
+        let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
+        let outcome = provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
+            swarm.run(mut_cfg, log)?
+        }
+        assert outcome.workers.len() == 0
+        assert call_count(calls) == 1
+        assert outcome.plan.workers[0].model == swarm.DEFAULT_WORKER_MODEL
+        let plan_text = std.sys.Fs.read_text(std.path.join(outcome.log.dir, "plan.json"))?
+        assert plan_text.contains("deepseek-v4.1-flash-1017")
+        assert !plan_text.contains("glm-5.3-flash")
+    }
+}
+
+test "dry-run com --worker-model glm-5.3-flash mantém glm-5.3-flash no plano" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let calls = new_calls()
+        defer std.sync.Shared.release_mutex(move calls)
+        let plan_json = r#"{"complexity": "simple", "workers": [{"role": "unico", "prompt": "X", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "r"}"#
+        let script = std.Vec.new<swarm.FakeScript>()
+        push_ok(mut script, "glm-5.2", plan_json)
+        let mut_cfg = test_cfg("tarefa")
+        mut_cfg.dry_run = true
+        mut_cfg.worker_model_override = std.Option.Some { value: "glm-5.3-flash" }
+        let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
+        let outcome = provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
+            swarm.run(mut_cfg, log)?
+        }
+        assert outcome.workers.len() == 0
+        assert call_count(calls) == 1
+        assert outcome.plan.workers[0].model == "glm-5.3-flash"
+        let plan_text = std.sys.Fs.read_text(std.path.join(outcome.log.dir, "plan.json"))?
+        assert plan_text.contains("glm-5.3-flash")
+    }
+}
+
 test "se todos os workers falham, run falha com AllWorkersFailed" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
         defer { tmp.close() ?? () }
         let calls = new_calls()
         defer std.sync.Shared.release_mutex(move calls)
-        let plan_json = r#"{"complexity": "medium", "workers": [{"role": "alfa", "prompt": "A", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "prompt": "B", "model": "glm-5.3-flash"}], "review": false, "reason": "r"}"#
+        let plan_json = r#"{"complexity": "medium", "workers": [{"role": "alfa", "prompt": "A", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "prompt": "B", "model": "qwen4-35b-a3b"}], "review": false, "reason": "r"}"#
         let script = std.Vec.new<swarm.FakeScript>()
         push_ok(mut script, "glm-5.2", plan_json)
         push_fail(mut script, "deepseek-v4.1-flash-1017", swarm.ProviderError.Transport { detail: "caiu" })
         push_fail(mut script, "deepseek-v4.1-flash-1017", swarm.ProviderError.Transport { detail: "caiu" })
         push_fail(mut script, "deepseek-v4.1-flash-1017", swarm.ProviderError.Transport { detail: "caiu" })
         push_fail(mut script, "deepseek-v4.1-flash-1017", swarm.ProviderError.Transport { detail: "caiu" })
-        push_fail(mut script, "glm-5.3-flash", swarm.ProviderError.Transport { detail: "caiu" })
-        push_fail(mut script, "glm-5.3-flash", swarm.ProviderError.Transport { detail: "caiu" })
-        push_fail(mut script, "glm-5.3-flash", swarm.ProviderError.Transport { detail: "caiu" })
-        push_fail(mut script, "glm-5.3-flash", swarm.ProviderError.Transport { detail: "caiu" })
+        push_fail(mut script, "qwen4-35b-a3b", swarm.ProviderError.Transport { detail: "caiu" })
+        push_fail(mut script, "qwen4-35b-a3b", swarm.ProviderError.Transport { detail: "caiu" })
+        push_fail(mut script, "qwen4-35b-a3b", swarm.ProviderError.Transport { detail: "caiu" })
+        push_fail(mut script, "qwen4-35b-a3b", swarm.ProviderError.Transport { detail: "caiu" })
         let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
         let res: std.Result<swarm.RunOutcome, swarm.EngineError> = try {
             std.Result.Ok(provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
@@ -232,14 +280,14 @@ test "worker falho não derruba os demais" {
         defer { tmp.close() ?? () }
         let calls = new_calls()
         defer std.sync.Shared.release_mutex(move calls)
-        let plan_json = r#"{"complexity": "medium", "workers": [{"role": "alfa", "prompt": "A", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "prompt": "B", "model": "glm-5.3-flash"}], "review": false, "reason": "r"}"#
+        let plan_json = r#"{"complexity": "medium", "workers": [{"role": "alfa", "prompt": "A", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "prompt": "B", "model": "qwen4-35b-a3b"}], "review": false, "reason": "r"}"#
         let script = std.Vec.new<swarm.FakeScript>()
         push_ok(mut script, "glm-5.2", plan_json)
         push_ok(mut script, "deepseek-v4.1-flash-1017", "só A")
-        push_fail(mut script, "glm-5.3-flash", swarm.ProviderError.Transport { detail: "timeout" })
-        push_fail(mut script, "glm-5.3-flash", swarm.ProviderError.Transport { detail: "timeout" })
-        push_fail(mut script, "glm-5.3-flash", swarm.ProviderError.Transport { detail: "timeout" })
-        push_fail(mut script, "glm-5.3-flash", swarm.ProviderError.Transport { detail: "timeout" })
+        push_fail(mut script, "qwen4-35b-a3b", swarm.ProviderError.Transport { detail: "timeout" })
+        push_fail(mut script, "qwen4-35b-a3b", swarm.ProviderError.Transport { detail: "timeout" })
+        push_fail(mut script, "qwen4-35b-a3b", swarm.ProviderError.Transport { detail: "timeout" })
+        push_fail(mut script, "qwen4-35b-a3b", swarm.ProviderError.Transport { detail: "timeout" })
         push_ok(mut script, "glm-5.2", "síntese com o que sobrou")
         let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
         let outcome = provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {

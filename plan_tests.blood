@@ -2,15 +2,24 @@
 namespace swarm
 
 test "plano JSON puro é interpretado" {
-    let text = r#"{"complexity": "medium", "workers": [{"role": "analista", "prompt": "analise X", "model": "glm-5.3-flash"}], "review": false, "reason": "ok"}"#
+    let text = r#"{"complexity": "medium", "workers": [{"role": "analista", "prompt": "analise X", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "ok"}"#
     let plan = swarm.parse_plan(text, "tarefa original", 6)
     assert plan.complexity == "medium"
     assert plan.workers.len() == 1
     assert plan.workers[0].role == "analista"
     assert plan.workers[0].prompt == "analise X"
-    assert plan.workers[0].model == "glm-5.3-flash"
+    assert plan.workers[0].model == "deepseek-v4.1-flash-1017"
     assert plan.review == false
     assert plan.fallback == false
+}
+
+test "glm-5.3-flash vindo do planejador vira o worker padrão" {
+    let text = r#"{"complexity": "medium", "workers": [{"role": "a", "prompt": "p", "model": "glm-5.3-flash"}, {"role": "b", "prompt": "q", "model": "qwen4-35b-a3b"}, {"role": "c", "prompt": "r", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "r"}"#
+    let plan = swarm.parse_plan(text, "tarefa", 6)
+    assert plan.workers.len() == 3
+    assert plan.workers[0].model == swarm.DEFAULT_WORKER_MODEL
+    assert plan.workers[1].model == "qwen4-35b-a3b"
+    assert plan.workers[2].model == "deepseek-v4.1-flash-1017"
 }
 
 test "cerca ```json e texto ao redor são tolerados" {
@@ -22,7 +31,7 @@ test "cerca ```json e texto ao redor são tolerados" {
 }
 
 test "vírgula sobrando antes de } e ] é removida" {
-    let text = r#"{"complexity": "medium", "workers": [{"role": "a", "prompt": "p", "model": "glm-5.3-flash",},], "review": true, "reason": "r",}"#
+    let text = r#"{"complexity": "medium", "workers": [{"role": "a", "prompt": "p", "model": "deepseek-v4.1-flash-1017",},], "review": true, "reason": "r",}"#
     let plan = swarm.parse_plan(text, "tarefa", 6)
     assert plan.fallback == false
     assert plan.workers.len() == 1
@@ -52,14 +61,14 @@ test "modelo ausente ou desconhecido vira deepseek-v4.1-flash-1017" {
 }
 
 test "role e prompt ausentes ganham padrões" {
-    let text = r#"{"complexity": "simple", "workers": [{"model": "glm-5.3-flash"}], "review": false, "reason": "r"}"#
+    let text = r#"{"complexity": "simple", "workers": [{"model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "r"}"#
     let plan = swarm.parse_plan(text, "tarefa cheia", 6)
     assert plan.workers[0].role == "worker-1"
     assert plan.workers[0].prompt == "tarefa cheia"
 }
 
 test "complexity inválida vira medium" {
-    let text = r#"{"complexity": "enormous", "workers": [{"role": "a", "prompt": "p", "model": "glm-5.3-flash"}], "review": false, "reason": "r"}"#
+    let text = r#"{"complexity": "enormous", "workers": [{"role": "a", "prompt": "p", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "r"}"#
     let plan = swarm.parse_plan(text, "tarefa", 6)
     assert plan.complexity == "medium"
 }

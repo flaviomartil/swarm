@@ -38,6 +38,10 @@ test "opções longas e forma --flag=valor" {
             assert opts.worker_timeout_s == 90
             assert opts.planner_model is std.Option.Some
             assert opts.worker_model is std.Option.Some
+            match opts.worker_model {
+                std.Option.Some { value } => assert value == "glm-5.3-flash",
+                std.Option.None => assert false,
+            }
             assert opts.synth_model is std.Option.Some
         }
         _ => assert false,

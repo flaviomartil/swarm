@@ -10,7 +10,7 @@ Regras:
 - Tarefa simples => exatamente 1 worker, sem revisão.
 - Tarefa média => 2 a 4 workers.
 - Tarefa complexa => 4 a 8 workers, com revisão crítica (review: true) quando o custo de um erro justificar a revisão.
-- Atribua a cada worker um modelo rápido e barato da lista: deepseek-v4.1-flash-1017, glm-5.3-flash, qwen4-35b-a3b.
+- Atribua a cada worker um modelo rápido e barato da lista: deepseek-v4.1-flash-1017, qwen4-35b-a3b.
 - Responda APENAS com o JSON do plano (sem texto fora do JSON).
 
 Formato obrigatório:
