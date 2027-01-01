@@ -1,0 +1,100 @@
+/// Anexos de contexto (`--context`): como cada etapa do swarm os enxerga (funções puras).
+///
+/// Só os workers recebem o conteúdo integral. O planejador recebe um índice com um
+/// trecho de cada anexo; síntese e revisão recebem apenas os nomes, para não
+/// reenviar o dump que os workers já processaram.
+namespace swarm
+
+/// Um arquivo de contexto já lido.
+pub struct ContextFile {
+    pub name: str,
+    pub content: str,
+}
+
+/// Tamanho máximo, em bytes, do trecho de cada anexo enviado ao planejador.
+pub const CONTEXT_EXCERPT_BYTES: u64 = 400
+
+/// Nome do arquivo sem os diretórios: o caminho local não vai para a API.
+pub fn context_name(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 {
+            break
+        }
+        i -= 1
+    }
+    path[i..path.len()].clone()
+}
+
+/// Anexa um arquivo já lido. Nomes repetidos ganham `#2`, `#3`... para que as
+/// etapas não confundam um anexo com outro.
+pub fn add_context(mut files: std.Vec<ContextFile>, path: str, move content: str) {
+    let base = context_name(path)
+    let name = base.clone()
+    let next = 2u64
+    let i = 0u64
+    while i < files.len() {
+        let f = files.get_view(i) ?? break
+        if f.name == name {
+            name = "$base#$next"
+            next += 1
+            i = 0
+        } else {
+            i += 1
+        }
+    }
+    files.push(ContextFile { name: name, content: content })
+}
+
+/// Prefixo de `text` com no máximo `max` bytes, sem cortar um caractere UTF-8.
+pub fn excerpt(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    "${text[0u64..text.floor_char_boundary(max)]} [...]"
+}
+
+/// Tarefa dos workers: a tarefa seguida do conteúdo integral dos anexos.
+pub fn task_with_context(task: str, files: std.Vec<ContextFile>) -> str {
+    if files.is_empty() {
+        return task.clone()
+    }
+    let blocks = std.Vec.new<str>()
+    let i = 0u64
+    while i < files.len() {
+        let f = files.get_view(i) ?? break
+        blocks.push("<anexo nome=\"${f.name}\">\n${f.content}\n</anexo>")
+        i += 1
+    }
+    "$task\n\nAnexos de contexto:\n\n${std.text.join(blocks, "\n\n")}"
+}
+
+/// Tarefa do planejador: nome, tamanho e início de cada anexo.
+pub fn task_with_manifest(task: str, files: std.Vec<ContextFile>) -> str {
+    if files.is_empty() {
+        return task.clone()
+    }
+    let entries = std.Vec.new<str>()
+    let i = 0u64
+    while i < files.len() {
+        let f = files.get_view(i) ?? break
+        entries.push("<anexo nome=\"${f.name}\" bytes=\"${f.content.len()}\">\n${excerpt(f.content, CONTEXT_EXCERPT_BYTES)}\n</anexo>")
+        i += 1
+    }
+    "$task\n\nAnexos de contexto (aqui só o início de cada um; todos os workers recebem todos na íntegra):\n\n${std.text.join(entries, "\n\n")}"
+}
+
+/// Tarefa da síntese e da revisão: só os nomes dos anexos.
+pub fn task_with_names(task: str, files: std.Vec<ContextFile>) -> str {
+    if files.is_empty() {
+        return task.clone()
+    }
+    let names = std.Vec.new<str>()
+    let i = 0u64
+    while i < files.len() {
+        let f = files.get_view(i) ?? break
+        names.push(f.name.clone())
+        i += 1
+    }
+    "$task\n\nAnexos analisados pelos workers (conteúdo omitido nesta etapa; não descarte uma afirmação só porque você não vê o anexo): ${std.text.join(names, ", ")}"
+}

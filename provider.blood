@@ -104,6 +104,17 @@ priv struct InChatResponse {
     usage: std.Option<InUsage>,
 }
 
+/// Espera máxima pelos headers de uma conclusão. A chamada não é streaming, então os
+/// headers só chegam quando a geração termina; planejador, síntese e revisão passam
+/// de 120s. Fica acima do timeout de leitura do proxy (300s).
+pub const COMPLETION_HEADERS_MS: u64 = 310_000
+
+/// Timeouts de transporte de uma conclusão (os workers têm ainda o `--worker-timeout`).
+pub fn completion_timeout() -> http.ClientTimeout {
+    let t = http.ClientTimeout.streaming()
+    http.ClientTimeout { connect_ms: t.connect_ms, headers_ms: COMPLETION_HEADERS_MS, total_ms: t.total_ms, idle_ms: t.idle_ms }
+}
+
 /// Implementação HTTP contra `{base_url}/chat/completions` (API da Adaption Labs).
 pub layer Provider.Adaption(base_url: str, api_key: str): Provider needs { http.Client } {
     fn complete(req: CompletionRequest) -> CompletionResult fails { ProviderError } {
@@ -118,7 +129,7 @@ pub layer Provider.Adaption(base_url: str, api_key: str): Provider needs { http.
         }
         let request = request
             .with_json(out)
-            .with_timeout(http.ClientTimeout.streaming())
+            .with_timeout(completion_timeout())
         let resp = http.Client.execute(request) catch {
             http.ClientError.Request { kind, .. } => match kind {
                 http.RequestError.Cancelled => fail ProviderError.Cancelled { detail: "requisição cancelada" },

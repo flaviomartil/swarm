@@ -307,6 +307,154 @@ test "worker falho não derruba os demais" {
     }
 }
 
+priv fn prompts_of(calls: std.sync.Shared<std.sync.Mutex<std.Vec<swarm.RecordedCall>>>) -> std.Vec<str> {
+    std.sync.Shared.with_mutex(calls, { c =>
+        let out = std.Vec.new<str>()
+        let i = 0u64
+        while i < c.len() {
+            let call = c.get_view(i) ?? break
+            out.push(call.prompt.clone())
+            i += 1
+        }
+        out
+    })
+}
+
+priv fn push_down(mut script: std.Vec<swarm.FakeScript>, model: str) {
+    for _attempt in 0u64..4u64 {
+        push_fail(mut script, model.clone(), swarm.ProviderError.Transport { detail: "timeout de transporte" })
+    }
+}
+
+priv const TWO_WORKERS_REVIEW: str = r#"{"complexity": "complex", "workers": [{"role": "alfa", "prompt": "A", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "prompt": "B", "model": "qwen4-35b-a3b"}], "review": true, "reason": "r"}"#
+
+test "anexos: workers recebem o conteúdo; síntese e revisão só os nomes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let calls = new_calls()
+        defer std.sync.Shared.release_mutex(move calls)
+        let script = std.Vec.new<swarm.FakeScript>()
+        push_ok(mut script, "glm-5.2", TWO_WORKERS_REVIEW.clone())
+        push_ok(mut script, "deepseek-v4.1-flash-1017", "saída A")
+        push_ok(mut script, "qwen4-35b-a3b", "saída B")
+        push_ok(mut script, "glm-5.2", "rascunho")
+        push_ok(mut script, "glm-5.2", "revisado")
+        let cfg = test_cfg("tarefa principal")
+        // o marcador fica depois do trecho que o planejador recebe
+        let dump = "inicio-da-captura ${"x".repeat(1_000)} FIM-DA-CAPTURA"
+        cfg.context = [swarm.ContextFile { name: "login.txt", content: dump }]
+        let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
+        let outcome = provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
+            swarm.run(cfg, log)?
+        }
+        assert outcome.final_text == "revisado"
+        let prompts = prompts_of(calls)
+        assert prompts.len() == 5
+        // planejador: índice com trecho, sem o conteúdo integral
+        assert prompts[0].contains("login.txt")
+        assert prompts[0].contains("inicio-da-captura")
+        assert !prompts[0].contains("FIM-DA-CAPTURA")
+        // os dois workers: conteúdo integral
+        assert prompts[1].contains("FIM-DA-CAPTURA")
+        assert prompts[2].contains("FIM-DA-CAPTURA")
+        // síntese e revisão: tarefa e nome, sem conteúdo
+        for i in 3u64..5u64 {
+            assert prompts[i].contains("tarefa principal")
+            assert prompts[i].contains("login.txt")
+            assert !prompts[i].contains("inicio-da-captura")
+            assert !prompts[i].contains("FIM-DA-CAPTURA")
+        }
+        let events = std.sys.Fs.read_text(std.path.join(outcome.log.dir, "events.jsonl"))?
+        assert events.contains("login.txt")
+        assert !events.contains("inicio-da-captura")
+    }
+}
+
+test "síntese falha após retries: entrega as saídas dos workers e grava os arquivos" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let calls = new_calls()
+        defer std.sync.Shared.release_mutex(move calls)
+        let script = std.Vec.new<swarm.FakeScript>()
+        push_ok(mut script, "glm-5.2", TWO_WORKERS_REVIEW.clone())
+        push_ok(mut script, "deepseek-v4.1-flash-1017", "achado do alfa")
+        push_down(mut script, "qwen4-35b-a3b")
+        push_down(mut script, "glm-5.2")
+        let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
+        let outcome = provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
+            swarm.run(test_cfg("tarefa"), log)?
+        }
+        assert outcome.warning is std.Option.Some
+        assert outcome.final_text.contains("AVISO")
+        assert outcome.final_text.contains("a síntese falhou")
+        assert outcome.final_text.contains("achado do alfa")
+        assert outcome.final_text.contains("Workers sem saída")
+        assert outcome.final_text.contains("beta")
+        // planner + alfa + 4 de beta + 4 de síntese; a revisão não é tentada
+        assert call_count(calls) == 10
+        assert std.sys.Fs.read_text(std.path.join(outcome.log.dir, "final.md"))? == outcome.final_text
+        assert std.sys.Fs.read_text(std.path.join(outcome.log.dir, "usage.json"))?.contains("\"synthesis\"")
+        let lines = std.sys.Fs.read_text(std.path.join(outcome.log.dir, "events.jsonl"))?.lines()
+        assert count_kind(lines, "synthesis_failed") == 1
+        assert count_kind(lines, "synthesis_finished") == 0
+        assert count_kind(lines, "review_skipped") == 1
+        assert count_kind(lines, "review_started") == 0
+        assert count_kind(lines, "run_finished") == 1
+        assert lines[lines.len() - 1u64].contains("degraded")
+    }
+}
+
+test "revisão falha: mantém o rascunho da síntese com aviso" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let calls = new_calls()
+        defer std.sync.Shared.release_mutex(move calls)
+        let script = std.Vec.new<swarm.FakeScript>()
+        push_ok(mut script, "glm-5.2", TWO_WORKERS_REVIEW.clone())
+        push_ok(mut script, "deepseek-v4.1-flash-1017", "saída A")
+        push_ok(mut script, "qwen4-35b-a3b", "saída B")
+        push_ok(mut script, "glm-5.2", "rascunho da síntese")
+        push_down(mut script, "glm-5.2")
+        let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
+        let outcome = provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
+            swarm.run(test_cfg("tarefa"), log)?
+        }
+        assert outcome.warning is std.Option.Some
+        assert outcome.final_text.contains("a revisão crítica falhou")
+        assert outcome.final_text.ends_with("rascunho da síntese")
+        assert std.sys.Fs.read_text(std.path.join(outcome.log.dir, "final.md"))? == outcome.final_text
+        assert std.sys.Fs.read_text(std.path.join(outcome.log.dir, "usage.json"))?.contains("\"review\"")
+        let lines = std.sys.Fs.read_text(std.path.join(outcome.log.dir, "events.jsonl"))?.lines()
+        assert count_kind(lines, "synthesis_finished") == 1
+        assert count_kind(lines, "review_failed") == 1
+        assert count_kind(lines, "review_finished") == 0
+        assert lines[lines.len() - 1u64].contains("degraded")
+    }
+}
+
+test "orçamento de retry esgotado: não inicia nova tentativa" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let calls = new_calls()
+        defer std.sync.Shared.release_mutex(move calls)
+        let script = std.Vec.new<swarm.FakeScript>()
+        push_down(mut script, "glm-5.2")
+        let cfg = test_cfg("tarefa")
+        cfg.dry_run = true
+        cfg.retry_budget_s = 0
+        let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
+        let outcome = provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
+            swarm.run(cfg, log)?
+        }
+        assert outcome.plan.fallback
+        assert call_count(calls) == 1
+    }
+}
+
 priv fn count_kind(lines: std.Vec<str>, kind: str) -> u64 {
     let needle = "\"kind\":\"${kind}\""
     let n = 0u64

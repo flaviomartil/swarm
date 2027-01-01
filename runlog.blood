@@ -99,7 +99,7 @@ fn two_digits(n: u64) -> str {
 /// Nome de arquivo seguro para o papel do worker.
 pub fn role_slug(role: str) -> str {
     let s = role.trim().replace(" ", "-").replace("/", "-")
-    if s.len() > 40u64 { s[0..40u64].clone() } else { s }
+    if s.len() > 40u64 { s[0..s.floor_char_boundary(40u64)].clone() } else { s }
 }
 
 pub fn RunLog.create(base: str, move ids: RunIds) -> RunLog needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {

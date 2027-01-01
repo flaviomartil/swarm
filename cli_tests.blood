@@ -83,3 +83,60 @@ test "valor ausente falha" {
     let res: std.Result<swarm.CliRequest, swarm.CliError> = try swarm.parse_cli(["--max-workers"])
     assert res is std.Result.Err
 }
+
+priv fn assert_task_file(move args: std.Vec<str>, expected: str) {
+    let req = swarm.parse_cli(args) catch {
+        e => {
+            assert false
+            return
+        }
+    }
+    match req {
+        swarm.CliRequest.Run { task, from_file, .. } => {
+            assert from_file
+            assert task == expected
+        }
+        _ => assert false,
+    }
+}
+
+test "-f, --file e --task-file leem de arquivo ou stdin" {
+    assert_task_file(["-f", "-"], "-")
+    assert_task_file(["--file", "t.md"], "t.md")
+    assert_task_file(["--task-file", "t.md"], "t.md")
+    assert_task_file(["--task-file=-", "--json"], "-")
+}
+
+test "--context é repetível e preserva a ordem" {
+    let req = swarm.parse_cli(["--context", "home.txt", "--context=lote.txt", "--context-file", "login.txt", "tarefa"])?
+    match req {
+        swarm.CliRequest.Run { task, from_file, opts } => {
+            assert task == "tarefa"
+            assert !from_file
+            assert opts.context_paths.len() == 3
+            assert opts.context_paths[0] == "home.txt"
+            assert opts.context_paths[1] == "lote.txt"
+            assert opts.context_paths[2] == "login.txt"
+        }
+        _ => assert false,
+    }
+}
+
+test "--context sem valor ou com stdin falha" {
+    let missing: std.Result<swarm.CliRequest, swarm.CliError> = try swarm.parse_cli(["x", "--context"])
+    assert missing is std.Result.Err
+    let stdin: std.Result<swarm.CliRequest, swarm.CliError> = try swarm.parse_cli(["x", "--context", "-"])
+    assert stdin is std.Result.Err(swarm.CliError.ContextFromStdin)
+}
+
+priv fn assert_rejected(move args: std.Vec<str>) {
+    let res: std.Result<swarm.CliRequest, swarm.CliError> = try swarm.parse_cli(args)
+    assert res is std.Result.Err
+}
+
+test "tarefa posicional junto com arquivo falha nas duas ordens" {
+    assert_rejected(["x", "-f", "t.md"])
+    assert_rejected(["-f", "t.md", "x"])
+    assert_rejected(["x", "--task-file", "t.md"])
+    assert_rejected(["-f", "a.md", "--file", "b.md"])
+}

@@ -61,6 +61,17 @@ flowchart TD
 4. **Critical review** (optional, when the plan says `review: true`) runs a second pass
    that points out gaps and produces the revised final answer.
 
+Once at least one worker has succeeded, its work is not thrown away. If synthesis still
+fails after retries, the answer is the successful worker outputs concatenated (the review
+is skipped); if only the review fails, the answer is the synthesis draft. Either way the
+answer starts with a warning, `final.md` and `usage.json` are written, `events.jsonl`
+records `synthesis_failed` or `review_failed`, `run_finished` has status `degraded`, the
+`--json` report carries a `warning` field, and the exit code is 0.
+
+Each completion may take up to 310 s to start answering (the proxy gives up at 300 s),
+and no new retry starts once a stage has already spent 600 s. Workers are also bounded by
+`--worker-timeout`.
+
 ## Why Blood?
 
 [Blood](https://github.com/anomalyco/blood) is a new systems language, and it fits this
@@ -126,7 +137,7 @@ git clone https://github.com/flaviomartil/swarm.git
 cd swarm
 blood pkg lock   # only needed if package.lock is missing or you changed package.blood
 blood check      # types / ownership checks
-blood test       # 43 offline tests, no network required
+blood test       # 57 offline tests, no network required
 ./install.sh     # builds the release binary and installs the proxy
 ```
 
@@ -144,7 +155,8 @@ Make sure `~/.local/bin` is on your `PATH`, then authenticate (see below) and ru
 
 ```
 swarm "your task"                run a task (quote it)
-swarm -f task.md                 read the task from a file
+swarm -f task.md                 read the task from a file (also --task-file, --file)
+swarm -f -                       read the task from stdin
 swarm proxy start                start the local proxy (127.0.0.1:8787)
 swarm proxy stop                 stop the local proxy
 swarm proxy status               check the proxy (exit 1 when stopped)
@@ -153,6 +165,8 @@ swarm -h | --help                show usage
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
+| `-f`, `--task-file F` | — | Read the task from file `F`, or from stdin when `F` is `-` |
+| `--context F` | — | Attach file `F` as context (repeatable, also `--context-file`) |
 | `--max-workers N` | `6` | Maximum number of parallel workers |
 | `--worker-timeout N` | `180` | Per-worker timeout in seconds |
 | `--planner-model M` | `glm-5.2` | Model used by the planner |
@@ -170,6 +184,9 @@ swarm "compare 3 cache approaches for a Node API and recommend one"
 # Same, but the task comes from a file, with tighter limits
 swarm -f task.md --max-workers 4 --worker-timeout 240
 
+# Large inputs: task from stdin, one context file per area
+cat task.md | swarm -f - --context home.txt --context login.txt
+
 # Inspect what the planner would do, without spending worker tokens
 swarm --dry-run "propose a schema for this REST API"
 
@@ -179,6 +196,21 @@ swarm --json "compare 3 cache approaches for a Node API" > report.json
 # Force every worker onto one model, ignoring the planner's picks
 swarm --worker-model deepseek-v4.1-flash-1017 "propose a schema for this REST API"
 ```
+
+### Context files
+
+`--context` keeps large material (page captures, logs, source files) out of the command
+line and out of the final stages:
+
+| Stage | What it receives |
+| --- | --- |
+| Planner | the task, plus each file's name, size and first 400 bytes |
+| Workers | the task and the full content of **every** file |
+| Synthesizer and review | the task and the file names only |
+
+Only the file name (no directories) is sent to the API; repeated names get `#2`, `#3`. Text pasted into the task itself
+(positional or `-f`) is sent to every stage, so put bulky material in `--context`.
+`--context` does not accept `-`: stdin is reserved for the task.
 
 ## Configuration
 
@@ -245,8 +277,9 @@ runs/20261230-143012/
 ```
 
 `events.jsonl` records `run_started`, `plan_created`, `worker_started`,
-`worker_finished` / `worker_failed`, `synthesis_started`, `synthesis_finished`,
-`review_started`, `review_finished` and `run_finished`. Every event carries the run's
+`worker_finished` / `worker_failed`, `synthesis_started`, `synthesis_finished` /
+`synthesis_failed`, `review_started`, `review_finished` / `review_failed` /
+`review_skipped` and `run_finished`. Every event carries the run's
 `session_id`, `thread_id` and `run_id` plus an RFC 3339 timestamp, which makes a run easy
 to trace, diff or replay.
 
@@ -295,11 +328,12 @@ degrades the answer, it doesn't kill the run.
 blood test
 ```
 
-**43/43 tests pass, fully offline**: planner JSON parsing and repair, worker-model
+**57/57 tests pass, fully offline**: planner JSON parsing and repair, worker-model
 normalization (`glm-5.3-flash` from the planner falls back to the default; explicit
 `--worker-model` overrides win, including in dry-run), the
 `content` → `reasoning_content` fallback (via an HTTP stub), worker capping, complete
 engine flows with the `FakeProvider` (simple, multi-worker, review, retries, failures,
+context separation, synthesis and review fallbacks,
 dry-run), `events.jsonl` verification, CLI parsing and the log/proxy utilities.
 
 ## License
@@ -325,7 +359,7 @@ sumir, basta apontar `SWARM_BASE_URL` para `https://api.prod.adaptionlabs.ai/api
 
 Para compilar e instalar: instale o Blood 0.0.28
 (`curl -fsSL https://blood-lang.org/install.sh | sh`), depois `blood check`, `blood test`
-(43/43, offline) e `./install.sh`, que compila com
+(57/57, offline) e `./install.sh`, que compila com
 `blood build --release swarm.main -o ~/.local/bin/swarm` e instala o proxy em
 `~/.local/share/swarm/proxy/`. Autenticação via `ADAPTION_API_KEY` ou
 `~/.config/adaption/api_key`. Licença MIT.

@@ -42,3 +42,8 @@ test "UsageReport.build soma os totais" {
     assert report.totals.total_tokens == 45
     assert report.totals.duration_ms == 300
 }
+
+test "role_slug não corta caractere UTF-8 no meio" {
+    let slug = swarm.role_slug("${"x".repeat(39)}é fim")
+    assert slug == "x".repeat(39)
+}
