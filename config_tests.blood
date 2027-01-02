@@ -1,0 +1,360 @@
+/// Testes da camada de configuração multi-provider (parsing, defaults, env overrides, chaves).
+namespace swarm
+
+test "parse_config interpreta providers.json completo" {
+    let text = r#"{
+      "default_provider": "openrouter",
+      "providers": [
+        {
+          "name": "openrouter",
+          "base_url": "https://openrouter.ai/api/v1",
+          "api_key_env": "OPENROUTER_API_KEY",
+          "transport": "direct",
+          "headers": { "HTTP-Referer": "https://example.com", "X-Title": "swarm" },
+          "max_tokens_field": "max_completion_tokens",
+          "send_max_tokens": true,
+          "supports_streaming": true,
+          "models": [
+            { "id": "m1", "tags": ["planner"], "notes": "forte" },
+            { "id": "m2", "tags": ["worker", "fast"] }
+          ]
+        },
+        {
+          "name": "ollama",
+          "base_url": "http://127.0.0.1:11434/v1",
+          "transport": "direct",
+          "send_max_tokens": false,
+          "models": [ { "id": "local", "tags": [] } ]
+        }
+      ]
+    }"#
+    let cfg = swarm.parse_config(text)?
+    assert cfg.default_provider == "openrouter"
+    assert cfg.providers.len() == 2
+    let or_p = swarm.find_provider(cfg, "openrouter") ?? assert false
+    assert or_p.base_url == "https://openrouter.ai/api/v1"
+    assert or_p.api_key_env == std.Option.Some { value: "OPENROUTER_API_KEY" }
+    assert or_p.api_key_file is std.Option.None
+    assert or_p.transport is swarm.Transport.Direct
+    assert or_p.max_tokens_field == "max_completion_tokens"
+    assert or_p.send_max_tokens
+    assert or_p.supports_streaming
+    assert or_p.headers.len() == 2
+    assert or_p.headers[0].0 == "HTTP-Referer"
+    assert or_p.headers[0].1 == "https://example.com"
+    assert or_p.headers[1].0 == "X-Title"
+    assert or_p.models.len() == 2
+    assert or_p.models[0].id == "m1"
+    assert or_p.models[0].tags.len() == 1
+    assert or_p.models[0].tags[0] == "planner"
+    assert or_p.models[0].notes is std.Option.Some
+    assert or_p.models[1].notes is std.Option.None
+    let ol = swarm.find_provider(cfg, "ollama") ?? assert false
+    assert !ol.send_max_tokens
+    assert ol.api_key_env is std.Option.None
+    assert ol.api_key_file is std.Option.None
+}
+
+test "parse_config aplica defaults quando campos opcionais omitem" {
+    let text = r#"{"providers": [{"name": "x", "base_url": "https://x.ai/v1"}]}"#
+    let cfg = swarm.parse_config(text)?
+    assert cfg.default_provider == "x"
+    let p = swarm.find_provider(cfg, "x") ?? assert false
+    assert p.transport is swarm.Transport.Auto
+    assert p.max_tokens_field == "max_tokens"
+    assert p.send_max_tokens
+    assert p.supports_streaming
+    assert p.headers.len() == 0
+    assert p.models.len() == 0
+    assert p.api_key_env is std.Option.None
+    assert p.api_key_file is std.Option.None
+}
+
+test "parse_config aceita headers no formato lista de name/value" {
+    let text = r#"{
+      "providers": [{
+        "name": "h", "base_url": "https://h",
+        "headers": [ {"name": "X-A", "value": "1"}, {"name": "X-B", "value": "2"} ]
+      }]
+    }"#
+    let cfg = swarm.parse_config(text)?
+    let p = swarm.find_provider(cfg, "h") ?? assert false
+    assert p.headers.len() == 2
+    assert p.headers[0].0 == "X-A"
+    assert p.headers[0].1 == "1"
+    assert p.headers[1].0 == "X-B"
+    assert p.headers[1].1 == "2"
+}
+
+test "parse_config rejeita json ruim, transport inválido e provider incompleto" {
+    let bad_json: std.Result<swarm.ProvidersConfig, swarm.ConfigError> = try swarm.parse_config("não é json")
+    assert bad_json is std.Result.Err
+    let bad_transport: std.Result<swarm.ProvidersConfig, swarm.ConfigError> = try swarm.parse_config(
+        r#"{"providers": [{"name": "x", "base_url": "https://x", "transport": "pombo"}]}"#)
+    assert bad_transport is std.Result.Err
+    let no_base: std.Result<swarm.ProvidersConfig, swarm.ConfigError> = try swarm.parse_config(
+        r#"{"providers": [{"name": "x"}]}"#)
+    assert no_base is std.Result.Err
+    let no_providers: std.Result<swarm.ProvidersConfig, swarm.ConfigError> = try swarm.parse_config(r#"{"providers": []}"#)
+    assert no_providers is std.Result.Err
+    let duplicate: std.Result<swarm.ProvidersConfig, swarm.ConfigError> = try swarm.parse_config(
+        r#"{"providers": [{"name": "x", "base_url": "https://x"}, {"name": "x", "base_url": "https://y"}]}"#)
+    assert duplicate is std.Result.Err
+    let unknown_default: std.Result<swarm.ProvidersConfig, swarm.ConfigError> = try swarm.parse_config(
+        r#"{"default_provider": "fantasma", "providers": [{"name": "x", "base_url": "https://x"}]}"#)
+    assert unknown_default is std.Result.Err
+}
+
+test "default_config traz a Adaption Labs completa" {
+    let cfg = swarm.default_config()
+    assert cfg.default_provider == "adaption"
+    assert cfg.providers.len() == 1
+    let p = swarm.find_provider(cfg, "adaption") ?? assert false
+    assert p.base_url == "https://api.prod.adaptionlabs.ai/api/v1"
+    assert p.api_key_env == std.Option.Some { value: "ADAPTION_API_KEY" }
+    assert p.api_key_file == std.Option.Some { value: "~/.config/adaption/api_key" }
+    assert p.transport is swarm.Transport.Tls12Proxy
+    assert p.max_tokens_field == "max_tokens"
+    assert p.send_max_tokens
+    assert p.supports_streaming
+    assert p.models.len() == 4
+    assert p.models[0].id == "glm-5.2"
+    assert p.models[0].tags.len() == 3
+    assert p.models[3].id == "glm-5.3-flash"
+}
+
+test "load_config usa o padrão quando o arquivo não existe" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let missing_path = tmp.join("não-existe/providers.json")?
+        std.sys.Env.Test.set("SWARM_CONFIG", missing_path)
+        let cfg = swarm.load_config()?
+        assert cfg.default_provider == "adaption"
+        assert cfg.providers.len() == 1
+        assert cfg.providers[0].models.len() == 4
+    }
+}
+
+test "load_config lê o arquivo apontado por SWARM_CONFIG" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        std.sys.write_text(tmp.join("providers.json"), r#"{"providers": [{"name": "x", "base_url": "https://x.ai/v1"}]}"#)?
+        let cfg_path = tmp.join("providers.json")?
+        std.sys.Env.Test.set("SWARM_CONFIG", cfg_path)
+        let cfg = swarm.load_config()?
+        assert cfg.default_provider == "x"
+        assert cfg.providers.len() == 1
+    }
+}
+
+test "SWARM_BASE_URL sobrescreve a base do provider padrão e http:// força direct" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SWARM_BASE_URL", "http://127.0.0.1:9999/api/v1")
+        let cfg = swarm.apply_env_overrides(swarm.default_config())
+        let p = swarm.find_provider(cfg, "adaption") ?? assert false
+        assert p.base_url == "http://127.0.0.1:9999/api/v1"
+        assert p.transport is swarm.Transport.Direct
+    }
+}
+
+test "SWARM_BASE_URL https mantém o transporte configurado" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SWARM_BASE_URL", "https://outro.example.com/api/v1")
+        let cfg = swarm.apply_env_overrides(swarm.default_config())
+        let p = swarm.find_provider(cfg, "adaption") ?? assert false
+        assert p.base_url == "https://outro.example.com/api/v1"
+        assert p.transport is swarm.Transport.Tls12Proxy
+    }
+}
+
+test "SWARM_BASE_URL vazia não altera a configuração" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SWARM_BASE_URL", "")
+        let cfg = swarm.apply_env_overrides(swarm.default_config())
+        let p = swarm.find_provider(cfg, "adaption") ?? assert false
+        assert p.base_url == "https://api.prod.adaptionlabs.ai/api/v1"
+    }
+}
+
+test "expand_tilde expande apenas no início do caminho" {
+    assert swarm.expand_tilde("~/.config/adaption/api_key", "/home/box") == "/home/box/.config/adaption/api_key"
+    assert swarm.expand_tilde("~", "/home/box") == "/home/box"
+    assert swarm.expand_tilde("/abs/key", "/home/box") == "/abs/key"
+    assert swarm.expand_tilde("relativo~/key", "/home/box") == "relativo~/key"
+}
+
+test "key_status cobre env, arquivo, missing e none" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let key_path = tmp.join("api_key")?
+        std.sys.write_text(key_path, "  chave-do-arquivo  \n")?
+        std.sys.Env.Test.set("PROBE_API_KEY", "chave-da-env")
+
+        let by_env = swarm.ProviderConfig { name: "e", base_url: "https://e", api_key_env: std.Option.Some { value: "PROBE_API_KEY" } }
+        let s_env = swarm.key_status(by_env)?
+        assert s_env is swarm.KeyStatus.OkEnv
+
+        let by_file = swarm.ProviderConfig { name: "f", base_url: "https://f", api_key_file: std.Option.Some { value: key_path } }
+        let s_file = swarm.key_status(by_file)?
+        assert s_file is swarm.KeyStatus.OkFile
+
+        let missing_env = swarm.ProviderConfig { name: "m", base_url: "https://m", api_key_env: std.Option.Some { value: "PROBE_INEXISTENTE" } }
+        let s_missing_env = swarm.key_status(missing_env)?
+        assert s_missing_env is swarm.KeyStatus.Missing
+
+        let absent = tmp.join("sem-chave")?
+        let missing_file = swarm.ProviderConfig { name: "mf", base_url: "https://mf", api_key_file: std.Option.Some { value: absent } }
+        let s_missing_file = swarm.key_status(missing_file)?
+        assert s_missing_file is swarm.KeyStatus.Missing
+
+        let not_required = swarm.ProviderConfig { name: "n", base_url: "http://127.0.0.1:11434/v1" }
+        let s_none = swarm.key_status(not_required)?
+        assert s_none is swarm.KeyStatus.NotRequired
+    }
+}
+
+test "env tem precedência sobre arquivo de chave" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let key_path = tmp.join("api_key")?
+        std.sys.write_text(key_path, "chave-do-arquivo")?
+        std.sys.Env.Test.set("PROBE_API_KEY", "chave-da-env")
+        let p = swarm.ProviderConfig {
+            name: "both",
+            base_url: "https://both",
+            api_key_env: std.Option.Some { value: "PROBE_API_KEY" },
+            api_key_file: std.Option.Some { value: key_path },
+        }
+        let status = swarm.key_status(p)?
+        match status {
+            swarm.KeyStatus.OkEnv { var } => assert var == "PROBE_API_KEY",
+            _ => assert false,
+        }
+        let key = swarm.load_provider_key(p) ?? assert false
+        assert key == "chave-da-env"
+    }
+}
+
+test "load_provider_key lê o arquivo com trim e expande til" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let home = tmp.join("home")?
+        std.sys.Fs.make_dir_all("$home/.config/adaption")?
+        std.sys.write_text("$home/.config/adaption/api_key", "\n  chave-arquivo \n")?
+        std.sys.Env.Test.set("HOME", home)
+        let p = swarm.ProviderConfig {
+            name: "f",
+            base_url: "https://f",
+            api_key_env: std.Option.Some { value: "PROBE_INEXISTENTE" },
+            api_key_file: std.Option.Some { value: "~/.config/adaption/api_key" },
+        }
+        let key = swarm.load_provider_key(p) ?? assert false
+        assert key == "chave-arquivo"
+    }
+}
+
+test "describe_key_status não expõe valores de chave" {
+    assert swarm.describe_key_status(swarm.KeyStatus.OkEnv { var: "ADAPTION_API_KEY" }) == "ok (env ADAPTION_API_KEY)"
+    assert swarm.describe_key_status(swarm.KeyStatus.OkFile) == "ok (file)"
+    assert swarm.describe_key_status(swarm.KeyStatus.Missing) == "missing"
+    assert swarm.describe_key_status(swarm.KeyStatus.NotRequired) == "none"
+}
+
+// ---- SWARM_API_KEY genérico e SWARM_BASE_URL para outro host ----
+
+test "SWARM_API_KEY é fallback genérico para provider com api_key_env" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let p = swarm.ProviderConfig {
+            name: "g",
+            base_url: "https://g",
+            api_key_env: std.Option.Some { value: "GENERIC_PROBE_KEY" },
+        }
+        std.sys.Env.Test.set("SWARM_API_KEY", "chave-generica")
+        let status = swarm.key_status(p)?
+        match status {
+            swarm.KeyStatus.OkEnv { var } => assert var == "SWARM_API_KEY",
+            _ => assert false,
+        }
+        let key = swarm.load_provider_key(p) ?? assert false
+        assert key == "chave-generica"
+    }
+}
+
+test "env específica tem precedência sobre SWARM_API_KEY" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let p = swarm.ProviderConfig {
+            name: "both",
+            base_url: "https://both",
+            api_key_env: std.Option.Some { value: "SPECIFIC_PROBE_KEY" },
+        }
+        std.sys.Env.Test.set("SPECIFIC_PROBE_KEY", "chave-especifica")
+        std.sys.Env.Test.set("SWARM_API_KEY", "chave-generica")
+        let status = swarm.key_status(p)?
+        match status {
+            swarm.KeyStatus.OkEnv { var } => assert var == "SPECIFIC_PROBE_KEY",
+            _ => assert false,
+        }
+        let key = swarm.load_provider_key(p) ?? assert false
+        assert key == "chave-especifica"
+    }
+}
+
+test "SWARM_API_KEY perde para o arquivo quando a env específica falta" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let key_path = tmp.join("api_key")?
+        std.sys.write_text(key_path, "chave-arquivo")?
+        std.sys.Env.Test.set("SWARM_API_KEY", "chave-generica")
+        let p = swarm.ProviderConfig {
+            name: "mix",
+            base_url: "https://mix",
+            api_key_env: std.Option.Some { value: "PROBE_INEXISTENTE" },
+            api_key_file: std.Option.Some { value: key_path },
+        }
+        // ordem: env específica -> SWARM_API_KEY -> arquivo
+        let key = swarm.load_provider_key(p) ?? assert false
+        assert key == "chave-generica"
+    }
+}
+
+test "SWARM_BASE_URL de outro host remove a exigência de ADAPTION_API_KEY" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        std.sys.Env.Test.set("SWARM_BASE_URL", "http://127.0.0.1:11434/v1")
+        // sem SWARM_API_KEY: roda sem chave (ex.: Ollama local)
+        let cfg = swarm.apply_env_overrides(swarm.default_config())
+        let p = swarm.find_provider(cfg, "adaption") ?? assert false
+        assert p.base_url == "http://127.0.0.1:11434/v1"
+        assert p.api_key_env is std.Option.None
+        assert p.api_key_file is std.Option.None
+        let status = swarm.key_status(p)?
+        assert status is swarm.KeyStatus.NotRequired
+        // com SWARM_API_KEY: ela vira a env da chave
+        std.sys.Env.Test.set("SWARM_API_KEY", "chave-generica")
+        let cfg2 = swarm.apply_env_overrides(swarm.default_config())
+        let p2 = swarm.find_provider(cfg2, "adaption") ?? assert false
+        assert p2.api_key_env == std.Option.Some { value: "SWARM_API_KEY" }
+        let status2 = swarm.key_status(p2)?
+        match status2 {
+            swarm.KeyStatus.OkEnv { var } => assert var == "SWARM_API_KEY",
+            _ => assert false,
+        }
+        let key2 = swarm.load_provider_key(p2) ?? assert false
+        assert key2 == "chave-generica"
+    }
+}
+
+test "SWARM_BASE_URL apontando para a Adaption mantém ADAPTION_API_KEY" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        std.sys.Env.Test.set("SWARM_BASE_URL", "https://outra.adaptionlabs.ai/api/v1")
+        let cfg = swarm.apply_env_overrides(swarm.default_config())
+        let p = swarm.find_provider(cfg, "adaption") ?? assert false
+        assert p.api_key_env == std.Option.Some { value: "ADAPTION_API_KEY" }
+        assert p.api_key_file == std.Option.Some { value: "~/.config/adaption/api_key" }
+    }
+}

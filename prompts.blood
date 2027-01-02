@@ -1,28 +1,80 @@
 /// Construção de prompts (funções puras, sem serviços).
 namespace swarm
 
-/// Prompt do planejador: analisa a tarefa e devolve o JSON do plano.
-pub fn planner_prompt(task: str) -> str {
+/// Catálogo formatado para o prompt do planejador: um
+/// "- provider/model [tags] — notas" por linha.
+pub fn catalog_text(catalog: view std.Vec<CatalogEntry>) -> str {
+    let lines = std.Vec.new<str>()
+    let i = 0u64
+    while i < catalog.len() {
+        let e = catalog.get_view(i) ?? break
+        let line = "- ${e.provider}/${e.model}"
+        if !e.tags.is_empty() {
+            line.push(" [${std.text.join(e.tags, ", ")}]")
+        }
+        if e.notes is std.Option.Some { value: n } {
+            line.push(" — $n")
+        }
+        lines.push(line)
+        i += 1
+    }
+    if lines.is_empty() {
+        return "(nenhum provider com chave configurada)"
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Prompt do planejador: analisa a tarefa e devolve o JSON do plano. Recebe o catálogo
+/// de providers/modelos utilizáveis (com tags e notas) e o teto de workers; o planner
+/// decide quantos workers criar e escolhe provider/model de cada um.
+pub fn planner_prompt(task: str, catalog: view std.Vec<CatalogEntry>, max_workers: u64) -> str {
     """
 Você é o planejador de um sistema multi-agente (swarm). Analise a tarefa do usuário e proponha um plano de execução com workers especializados.
 
 Regras:
-- Tarefa simples => exatamente 1 worker, sem revisão.
-- Tarefa média => 2 a 4 workers.
-- Tarefa complexa => 4 a 8 workers, com revisão crítica (review: true) quando o custo de um erro justificar a revisão.
-- Atribua a cada worker um modelo rápido e barato da lista: deepseek-v4.1-flash-1017, qwen4-35b-a3b.
-- Responda APENAS com o JSON do plano (sem texto fora do JSON).
+- Você decide QUANTOS workers criar, de 1 até $max_workers.
+- Tarefa trivial ou direta (ex.: conta simples como "quanto é 2 + 2?", pergunta factual única) => exatamente 1 worker.
+- Tarefa média => 2 a 4 workers. Tarefa complexa => até $max_workers, com revisão crítica (review: true) quando o custo de um erro justificar a revisão.
+- Escolha provider e model de cada worker APENAS entre as opções do catálogo abaixo.
+- synth_provider e synth_model são opcionais: preencha quando fizer sentido usar outro provider/modelo na síntese; quando omitidos, a síntese cai no modelo do planejador.
+- Responda APENAS com o JSON do plano (nenhum texto fora do JSON).
+
+Catálogo de providers/modelos disponíveis (provider/model [tags] — notas):
+${swarm.catalog_text(catalog)}
 
 Formato obrigatório:
-{"complexity": "simple|medium|complex", "workers": [{"role": "papel do worker", "prompt": "instrução específica do worker", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "por que este plano"}
+{"workers":[{"role":"papel do worker","subtask":"instrução específica do worker","provider":"nome do provider","model":"id do modelo"}],"synth_provider":"opcional","synth_model":"opcional"}
 
 Tarefa do usuário:
 $task
 """
 }
 
+/// Prompt de retry do planejador: reenvia o pedido original junto com a saída anterior e
+/// a lista concreta de erros de validação, para o planner corrigir o JSON.
+pub fn planner_retry_prompt(original_prompt: str, previous_output: str, errors: view std.Vec<str>) -> str {
+    let listed = std.Vec.new<str>()
+    let i = 0u64
+    while i < errors.len() {
+        let e = errors.get_view(i) ?? break
+        listed.push("- $e")
+        i += 1
+    }
+    """
+$original_prompt
+
+Sua resposta anterior NÃO passou na validação. Corrija o JSON para eliminar TODOS os erros abaixo e responda APENAS com o JSON corrigido.
+
+Erros encontrados:
+${std.text.join(listed, "\n")}
+
+Saída anterior:
+$previous_output
+"""
+}
+
 /// Prompt de um worker.
-pub fn worker_prompt(role: str, instruction: str, task: str) -> str {
+pub fn worker_prompt(role: str, subtask: str, task: str) -> str {
     """
 Você é um worker do swarm especializado em: $role.
 
@@ -30,7 +82,7 @@ Tarefa geral do usuário:
 $task
 
 Sua missão específica:
-$instruction
+$subtask
 
 Entregue apenas o resultado da sua missão, de forma direta e completa, no idioma da tarefa.
 """

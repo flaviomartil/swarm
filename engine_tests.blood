@@ -1,11 +1,27 @@
-/// Testes do fluxo completo da engine com FakeProvider (sem rede).
+/// Testes do fluxo completo da engine com FakeProvider (sem rede) e do modo offline DemoFake.
 namespace swarm
+
+priv fn engine_catalog() -> std.Vec<swarm.CatalogEntry> {
+    let c = std.Vec.new<swarm.CatalogEntry>()
+    c.push(swarm.CatalogEntry { provider: "adaption", model: "glm-5.2", tags: ["planner", "synth"], notes: std.Option.None })
+    c.push(swarm.CatalogEntry { provider: "adaption", model: "deepseek-v4.1-flash-1017", tags: ["worker"], notes: std.Option.None })
+    c.push(swarm.CatalogEntry { provider: "adaption", model: "qwen4-35b-a3b", tags: ["worker", "fast"], notes: std.Option.None })
+    c
+}
+
+priv fn engine_mp_catalog() -> std.Vec<swarm.CatalogEntry> {
+    let c = test_catalog()
+    c.push(swarm.CatalogEntry { provider: "openrouter", model: "or-fast", tags: ["worker"], notes: std.Option.None })
+    c.push(swarm.CatalogEntry { provider: "openrouter", model: "or-synth", tags: ["synth"], notes: std.Option.None })
+    c
+}
 
 priv fn test_cfg(move task: str) -> swarm.EngineConfig {
     swarm.EngineConfig {
         task: task,
         planner_model: "glm-5.2",
-        synth_model: "glm-5.2",
+        default_provider: "adaption",
+        catalog: engine_catalog(),
         max_workers: 6,
         worker_timeout_s: 60,
         retry_attempts: 4,
@@ -38,6 +54,15 @@ priv fn call_at_has_model(calls: std.sync.Shared<std.sync.Mutex<std.Vec<swarm.Re
     })
 }
 
+priv fn call_at_has_provider(calls: std.sync.Shared<std.sync.Mutex<std.Vec<swarm.RecordedCall>>>, i: u64, provider: str) -> bool {
+    std.sync.Shared.with_mutex(calls, { c =>
+        match c.get_view(i) {
+            std.Option.Some { value } => value.provider_name == std.Option.Some { value: provider.clone() },
+            std.Option.None => false,
+        }
+    })
+}
+
 
 
 test "tarefa simples: 1 worker e passthrough sem síntese" {
@@ -46,7 +71,7 @@ test "tarefa simples: 1 worker e passthrough sem síntese" {
         defer { tmp.close() ?? () }
         let calls = new_calls()
         defer std.sync.Shared.release_mutex(move calls)
-        let plan_json = r#"{"complexity": "simple", "workers": [{"role": "unico", "prompt": "faça X", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "simples"}"#
+        let plan_json = r#"{"complexity": "simple", "workers": [{"role": "unico", "subtask": "faça X", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "simples"}"#
         let script = std.Vec.new<swarm.FakeScript>()
         push_ok(mut script, "glm-5.2", plan_json)
         push_ok(mut script, "deepseek-v4.1-flash-1017", "resultado do worker")
@@ -58,8 +83,11 @@ test "tarefa simples: 1 worker e passthrough sem síntese" {
         assert outcome.workers.len() == 1
         let w = outcome.workers.get_view(0u64) ?? assert false
         assert w.ok
+        assert w.provider == "adaption"
+        assert outcome.plan.workers[0].provider == "adaption"
         assert call_count(calls) == 2
         assert call_at_has_model(calls, 0, "glm-5.2")
+        assert call_at_has_provider(calls, 1, "adaption")
     }
 }
 
@@ -69,7 +97,7 @@ test "tarefa multi-worker: workers em paralelo + síntese" {
         defer { tmp.close() ?? () }
         let calls = new_calls()
         defer std.sync.Shared.release_mutex(move calls)
-        let plan_json = r#"{"complexity": "complex", "workers": [{"role": "alfa", "prompt": "faça A", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "prompt": "faça B", "model": "qwen4-35b-a3b"}], "review": false, "reason": "dois ângulos"}"#
+        let plan_json = r#"{"complexity": "complex", "workers": [{"role": "alfa", "subtask": "faça A", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "subtask": "faça B", "provider": "adaption", "model": "qwen4-35b-a3b"}], "review": false, "reason": "dois ângulos"}"#
         let script = std.Vec.new<swarm.FakeScript>()
         push_ok(mut script, "glm-5.2", plan_json)
         push_ok(mut script, "deepseek-v4.1-flash-1017", "saída A")
@@ -99,7 +127,7 @@ test "rodada de revisão crítica quando review é true" {
         defer { tmp.close() ?? () }
         let calls = new_calls()
         defer std.sync.Shared.release_mutex(move calls)
-        let plan_json = r#"{"complexity": "medium", "workers": [{"role": "unico", "prompt": "faça X", "model": "deepseek-v4.1-flash-1017"}], "review": true, "reason": "vale revisar"}"#
+        let plan_json = r#"{"complexity": "medium", "workers": [{"role": "unico", "subtask": "faça X", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}], "review": true, "reason": "vale revisar"}"#
         let script = std.Vec.new<swarm.FakeScript>()
         push_ok(mut script, "glm-5.2", plan_json)
         push_ok(mut script, "deepseek-v4.1-flash-1017", "saída do worker")
@@ -120,7 +148,7 @@ test "retry em 429 até o planner conseguir" {
         defer { tmp.close() ?? () }
         let calls = new_calls()
         defer std.sync.Shared.release_mutex(move calls)
-        let plan_json = r#"{"complexity": "simple", "workers": [{"role": "unico", "prompt": "faça X", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "ok"}"#
+        let plan_json = r#"{"complexity": "simple", "workers": [{"role": "unico", "subtask": "faça X", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "ok"}"#
         let script = std.Vec.new<swarm.FakeScript>()
         push_fail(mut script, "glm-5.2", swarm.ProviderError.RateLimited { detail: "429" })
         push_fail(mut script, "glm-5.2", swarm.ProviderError.RateLimited { detail: "429" })
@@ -145,7 +173,7 @@ test "events.jsonl é append-only com os eventos esperados" {
         defer { tmp.close() ?? () }
         let calls = new_calls()
         defer std.sync.Shared.release_mutex(move calls)
-        let plan_json = r#"{"complexity": "medium", "workers": [{"role": "alfa", "prompt": "A", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "prompt": "B", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "r"}"#
+        let plan_json = r#"{"complexity": "medium", "workers": [{"role": "alfa", "subtask": "A", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "subtask": "B", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "r"}"#
         let script = std.Vec.new<swarm.FakeScript>()
         push_ok(mut script, "glm-5.2", plan_json)
         push_ok(mut script, "deepseek-v4.1-flash-1017", "A")
@@ -157,8 +185,9 @@ test "events.jsonl é append-only com os eventos esperados" {
         }
         let text = std.sys.Fs.read_text(std.path.join(outcome.log.dir, "events.jsonl"))?
         let lines = text.lines()
-        assert lines.len() == 9
+        assert lines.len() == 10
         assert count_kind(lines, "run_started") == 1
+        assert count_kind(lines, "planner.attempt") == 1
         assert count_kind(lines, "plan_created") == 1
         assert count_kind(lines, "worker_started") == 2
         assert count_kind(lines, "worker_finished") == 2
@@ -168,6 +197,7 @@ test "events.jsonl é append-only com os eventos esperados" {
         assert count_kind(lines, "worker_failed") == 0
         assert text.contains("session_id")
         assert text.contains("run_id")
+        assert text.contains("\"ok\":true")
     }
 }
 
@@ -177,7 +207,7 @@ test "dry-run grava plano e não chama workers" {
         defer { tmp.close() ?? () }
         let calls = new_calls()
         defer std.sync.Shared.release_mutex(move calls)
-        let plan_json = r#"{"complexity": "simple", "workers": [{"role": "unico", "prompt": "X", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "r"}"#
+        let plan_json = r#"{"complexity": "simple", "workers": [{"role": "unico", "subtask": "X", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "r"}"#
         let script = std.Vec.new<swarm.FakeScript>()
         push_ok(mut script, "glm-5.2", plan_json)
         let mut_cfg = test_cfg("tarefa")
@@ -191,30 +221,10 @@ test "dry-run grava plano e não chama workers" {
         assert std.sys.Fs.exists(std.path.join(outcome.log.dir, "plan.json"))?
         assert std.sys.Fs.exists(std.path.join(outcome.log.dir, "usage.json"))?
         assert std.sys.Fs.exists(std.path.join(outcome.log.dir, "events.jsonl"))?
-    }
-}
-
-test "dry-run normaliza glm-5.3-flash do planejador para o worker padrão" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
-        defer { tmp.close() ?? () }
-        let calls = new_calls()
-        defer std.sync.Shared.release_mutex(move calls)
-        let plan_json = r#"{"complexity": "simple", "workers": [{"role": "unico", "prompt": "X", "model": "glm-5.3-flash"}], "review": false, "reason": "r"}"#
-        let script = std.Vec.new<swarm.FakeScript>()
-        push_ok(mut script, "glm-5.2", plan_json)
-        let mut_cfg = test_cfg("tarefa")
-        mut_cfg.dry_run = true
-        let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
-        let outcome = provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
-            swarm.run(mut_cfg, log)?
-        }
-        assert outcome.workers.len() == 0
-        assert call_count(calls) == 1
-        assert outcome.plan.workers[0].model == swarm.DEFAULT_WORKER_MODEL
+        // plan.json registra provider e model de cada worker
         let plan_text = std.sys.Fs.read_text(std.path.join(outcome.log.dir, "plan.json"))?
+        assert plan_text.contains("\"provider\":\"adaption\"")
         assert plan_text.contains("deepseek-v4.1-flash-1017")
-        assert !plan_text.contains("glm-5.3-flash")
     }
 }
 
@@ -224,12 +234,12 @@ test "dry-run com --worker-model glm-5.3-flash mantém glm-5.3-flash no plano" {
         defer { tmp.close() ?? () }
         let calls = new_calls()
         defer std.sync.Shared.release_mutex(move calls)
-        let plan_json = r#"{"complexity": "simple", "workers": [{"role": "unico", "prompt": "X", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "r"}"#
+        let plan_json = r#"{"complexity": "simple", "workers": [{"role": "unico", "subtask": "X", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "r"}"#
         let script = std.Vec.new<swarm.FakeScript>()
         push_ok(mut script, "glm-5.2", plan_json)
         let mut_cfg = test_cfg("tarefa")
         mut_cfg.dry_run = true
-        mut_cfg.worker_model_override = std.Option.Some { value: "glm-5.3-flash" }
+        mut_cfg.worker_overrides = swarm.parse_model_choices("glm-5.3-flash", mut_cfg.catalog, "adaption")
         let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
         let outcome = provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
             swarm.run(mut_cfg, log)?
@@ -237,6 +247,7 @@ test "dry-run com --worker-model glm-5.3-flash mantém glm-5.3-flash no plano" {
         assert outcome.workers.len() == 0
         assert call_count(calls) == 1
         assert outcome.plan.workers[0].model == "glm-5.3-flash"
+        assert outcome.plan.workers[0].provider == "adaption"
         let plan_text = std.sys.Fs.read_text(std.path.join(outcome.log.dir, "plan.json"))?
         assert plan_text.contains("glm-5.3-flash")
     }
@@ -248,7 +259,7 @@ test "se todos os workers falham, run falha com AllWorkersFailed" {
         defer { tmp.close() ?? () }
         let calls = new_calls()
         defer std.sync.Shared.release_mutex(move calls)
-        let plan_json = r#"{"complexity": "medium", "workers": [{"role": "alfa", "prompt": "A", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "prompt": "B", "model": "qwen4-35b-a3b"}], "review": false, "reason": "r"}"#
+        let plan_json = r#"{"complexity": "medium", "workers": [{"role": "alfa", "subtask": "A", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "subtask": "B", "provider": "adaption", "model": "qwen4-35b-a3b"}], "review": false, "reason": "r"}"#
         let script = std.Vec.new<swarm.FakeScript>()
         push_ok(mut script, "glm-5.2", plan_json)
         push_fail(mut script, "deepseek-v4.1-flash-1017", swarm.ProviderError.Transport { detail: "caiu" })
@@ -280,7 +291,7 @@ test "worker falho não derruba os demais" {
         defer { tmp.close() ?? () }
         let calls = new_calls()
         defer std.sync.Shared.release_mutex(move calls)
-        let plan_json = r#"{"complexity": "medium", "workers": [{"role": "alfa", "prompt": "A", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "prompt": "B", "model": "qwen4-35b-a3b"}], "review": false, "reason": "r"}"#
+        let plan_json = r#"{"complexity": "medium", "workers": [{"role": "alfa", "subtask": "A", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "subtask": "B", "provider": "adaption", "model": "qwen4-35b-a3b"}], "review": false, "reason": "r"}"#
         let script = std.Vec.new<swarm.FakeScript>()
         push_ok(mut script, "glm-5.2", plan_json)
         push_ok(mut script, "deepseek-v4.1-flash-1017", "só A")
@@ -326,7 +337,7 @@ priv fn push_down(mut script: std.Vec<swarm.FakeScript>, model: str) {
     }
 }
 
-priv const TWO_WORKERS_REVIEW: str = r#"{"complexity": "complex", "workers": [{"role": "alfa", "prompt": "A", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "prompt": "B", "model": "qwen4-35b-a3b"}], "review": true, "reason": "r"}"#
+priv const TWO_WORKERS_REVIEW: str = r#"{"complexity": "complex", "workers": [{"role": "alfa", "subtask": "A", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "subtask": "B", "provider": "adaption", "model": "qwen4-35b-a3b"}], "review": true, "reason": "r"}"#
 
 test "anexos: workers recebem o conteúdo; síntese e revisão só os nomes" {
     provide { std.sys.Host } {
@@ -452,6 +463,237 @@ test "orçamento de retry esgotado: não inicia nova tentativa" {
         }
         assert outcome.plan.fallback
         assert call_count(calls) == 1
+    }
+}
+
+test "planner: 1ª tentativa inválida, 2ª corrige → sucesso com 2 planner.attempt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let calls = new_calls()
+        defer std.sync.Shared.release_mutex(move calls)
+        let bad = r#"{"workers":[{"role":"a","subtask":"s","provider":"adaption","model":"modelo-inexistente"}]}"#
+        let good = r#"{"workers":[{"role":"unico","subtask":"faça X","provider":"adaption","model":"deepseek-v4.1-flash-1017"}], "review": false}"#
+        let script = std.Vec.new<swarm.FakeScript>()
+        push_ok(mut script, "glm-5.2", bad)
+        push_ok(mut script, "glm-5.2", good)
+        push_ok(mut script, "deepseek-v4.1-flash-1017", "feito")
+        let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
+        let outcome = provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
+            swarm.run(test_cfg("tarefa"), log)?
+        }
+        assert outcome.final_text == "feito"
+        assert outcome.plan.fallback == false
+        assert call_count(calls) == 3
+        // o retry prompt carrega o feedback concreto
+        let prompts = prompts_of(calls)
+        assert prompts[1].contains("NÃO passou na validação")
+        assert prompts[1].contains("modelo-inexistente")
+        let events = std.sys.Fs.read_text(std.path.join(outcome.log.dir, "events.jsonl"))?
+        let lines = events.lines()
+        assert count_kind(lines, "planner.attempt") == 2
+        assert events.contains("\"ok\":false")
+        assert events.contains("\"ok\":true")
+        assert events.contains("modelo-inexistente")
+    }
+}
+
+test "planner: 3 tentativas inválidas → falha clara com os erros de validação" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let calls = new_calls()
+        defer std.sync.Shared.release_mutex(move calls)
+        let bad = r#"{"workers":[]}"#
+        let script = std.Vec.new<swarm.FakeScript>()
+        push_ok(mut script, "glm-5.2", bad.clone())
+        push_ok(mut script, "glm-5.2", bad.clone())
+        push_ok(mut script, "glm-5.2", bad.clone())
+        let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
+        let run_dir = log.dir.clone()
+        let res: std.Result<swarm.RunOutcome, swarm.EngineError> = try {
+            std.Result.Ok(provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
+                swarm.run(test_cfg("tarefa"), log)?
+            })
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match res {
+            std.Result.Err(swarm.EngineError.PlannerInvalid { detail }) => {
+                assert detail.contains("3 tentativas")
+                assert detail.contains("ao menos 1")
+            },
+            _ => assert false,
+        }
+        assert call_count(calls) == 3
+        let events = std.sys.Fs.read_text(std.path.join(run_dir, "events.jsonl"))?
+        let lines = events.lines()
+        assert count_kind(lines, "planner.attempt") == 3
+        assert count_kind(lines, "run_finished") == 1
+        assert events.contains("\"ok\":false")
+    }
+}
+
+test "workers e síntese usam provider e model escolhidos pelo plano" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let calls = new_calls()
+        defer std.sync.Shared.release_mutex(move calls)
+        let plan_json = r#"{"complexity": "complex", "workers": [{"role": "alfa", "subtask": "A", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "subtask": "B", "provider": "openrouter", "model": "or-fast"}], "synth_provider": "openrouter", "synth_model": "or-synth", "review": false, "reason": "dois providers"}"#
+        let script = std.Vec.new<swarm.FakeScript>()
+        push_ok(mut script, "glm-5.2", plan_json)
+        push_ok(mut script, "deepseek-v4.1-flash-1017", "saída A")
+        push_ok(mut script, "or-fast", "saída B")
+        push_ok(mut script, "or-synth", "síntese final")
+        let cfg = swarm.EngineConfig {
+            task: "tarefa multi-provider",
+            planner_model: "glm-5.2",
+            default_provider: "adaption",
+            catalog: engine_mp_catalog(),
+            max_workers: 6,
+            worker_timeout_s: 60,
+            retry_attempts: 4,
+            retry_base_ms: 1,
+        }
+        let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
+        let outcome = provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
+            swarm.run(cfg, log)?
+        }
+        assert outcome.final_text == "síntese final"
+        assert outcome.plan.workers[0].provider == "adaption"
+        assert outcome.plan.workers[1].provider == "openrouter"
+        assert outcome.plan.synth_provider == std.Option.Some { value: "openrouter" }
+        assert outcome.plan.synth_model == std.Option.Some { value: "or-synth" }
+        // cada worker chamou com o próprio provider_name e model
+        assert call_at_has_provider(calls, 1, "adaption")
+        assert call_at_has_model(calls, 1, "deepseek-v4.1-flash-1017")
+        assert call_at_has_provider(calls, 2, "openrouter")
+        assert call_at_has_model(calls, 2, "or-fast")
+        // síntese no provider/model do plano
+        assert call_at_has_provider(calls, 3, "openrouter")
+        assert call_at_has_model(calls, 3, "or-synth")
+        // worker 1 @ adaption, worker 2 @ openrouter
+        let w1 = outcome.workers.get_view(0u64) ?? assert false
+        let w2 = outcome.workers.get_view(1u64) ?? assert false
+        assert w1.provider == "adaption"
+        assert w2.provider == "openrouter"
+    }
+}
+
+test "worker overrides em round-robin por worker" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let calls = new_calls()
+        defer std.sync.Shared.release_mutex(move calls)
+        let plan_json = r#"{"complexity": "medium", "workers": [{"role": "alfa", "subtask": "A", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "subtask": "B", "provider": "adaption", "model": "qwen4-35b-a3b"}], "review": false, "reason": "r"}"#
+        let script = std.Vec.new<swarm.FakeScript>()
+        push_ok(mut script, "glm-5.2", plan_json)
+        push_ok(mut script, "or-fast", "A")
+        push_ok(mut script, "or-synth", "B")
+        push_ok(mut script, "glm-5.2", "síntese")
+        let cfg = test_cfg("tarefa")
+        cfg.worker_overrides = swarm.parse_model_choices("openrouter:or-fast,openrouter:or-synth", cfg.catalog, "adaption")
+        let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
+        let outcome = provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
+            swarm.run(cfg, log)?
+        }
+        assert outcome.final_text == "síntese"
+        // round-robin: worker 0 → or-fast, worker 1 → or-synth
+        assert outcome.plan.workers[0].model == "or-fast"
+        assert outcome.plan.workers[0].provider == "openrouter"
+        assert outcome.plan.workers[1].model == "or-synth"
+        assert outcome.plan.workers[1].provider == "openrouter"
+        assert call_at_has_model(calls, 1, "or-fast")
+        assert call_at_has_provider(calls, 1, "openrouter")
+        assert call_at_has_model(calls, 2, "or-synth")
+        assert call_at_has_provider(calls, 2, "openrouter")
+        // síntese sem escolha do planner cai no modelo do planejador
+        assert call_at_has_model(calls, 3, "glm-5.2")
+    }
+}
+
+test "synth_override força provider e model da síntese" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let calls = new_calls()
+        defer std.sync.Shared.release_mutex(move calls)
+        let plan_json = r#"{"complexity": "medium", "workers": [{"role": "alfa", "subtask": "A", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}, {"role": "beta", "subtask": "B", "provider": "adaption", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "r"}"#
+        let script = std.Vec.new<swarm.FakeScript>()
+        push_ok(mut script, "glm-5.2", plan_json)
+        push_ok(mut script, "deepseek-v4.1-flash-1017", "A")
+        push_ok(mut script, "deepseek-v4.1-flash-1017", "B")
+        push_ok(mut script, "or-synth", "síntese forçada")
+        let cfg = test_cfg("tarefa")
+        cfg.catalog = engine_mp_catalog()
+        cfg.synth_override = std.Option.Some { value: swarm.ModelChoice { provider: std.Option.Some { value: "openrouter" }, model: "or-synth" } }
+        let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
+        let outcome = provide { swarm.Provider.Fake(move script, calls.share()), std.tasks.Tasks.Deterministic } {
+            swarm.run(cfg, log)?
+        }
+        assert outcome.final_text == "síntese forçada"
+        assert outcome.plan.synth_model == std.Option.Some { value: "or-synth" }
+        assert outcome.plan.synth_provider == std.Option.Some { value: "openrouter" }
+        assert call_at_has_provider(calls, 3, "openrouter")
+        assert call_at_has_model(calls, 3, "or-synth")
+    }
+}
+
+test "modo fake: tarefa curta roda offline com 1 worker e passthrough" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let cfg = swarm.EngineConfig {
+            task: "quanto é 2 + 2?",
+            planner_model: "glm-5.2",
+            default_provider: "fake",
+            max_workers: 6,
+            worker_timeout_s: 60,
+            retry_attempts: 4,
+            retry_base_ms: 1,
+        }
+        let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
+        let outcome = provide { swarm.Provider.DemoFake(), std.tasks.Tasks.Deterministic } {
+            swarm.run(cfg, log)?
+        }
+        assert outcome.plan.workers.len() == 1
+        assert outcome.workers.len() == 1
+        assert outcome.workers[0].provider == "fake"
+        assert outcome.final_text.contains("Análise simulada")
+        assert !outcome.final_text.contains("AVISO")
+        // plan.json registra o provider fake do plano
+        let plan_text = std.sys.Fs.read_text(std.path.join(outcome.log.dir, "plan.json"))?
+        assert plan_text.contains("\"provider\":\"fake\"")
+    }
+}
+
+test "modo fake: tarefa longa usa 2 workers e síntese estruturada" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("swarm-test")?
+        defer { tmp.close() ?? () }
+        let long_task = "x".repeat(300)
+        let cfg = swarm.EngineConfig {
+            task: long_task,
+            planner_model: "glm-5.2",
+            default_provider: "fake",
+            max_workers: 6,
+            worker_timeout_s: 60,
+            retry_attempts: 4,
+            retry_base_ms: 1,
+        }
+        let log = swarm.RunLog.create(tmp.join("runs"), swarm.RunIds { session_id: "s1", thread_id: "t1", run_id: "r1" })?
+        let outcome = provide { swarm.Provider.DemoFake(), std.tasks.Tasks.Deterministic } {
+            swarm.run(cfg, log)?
+        }
+        assert outcome.plan.workers.len() == 2
+        assert outcome.workers.len() == 2
+        assert outcome.final_text.contains("Resposta final")
+        assert outcome.final_text.contains("modo offline fake")
+        assert outcome.final_text.contains("Síntese consolidada")
+        assert outcome.plan.synth_provider == std.Option.Some { value: "fake" }
+        assert std.sys.Fs.read_text(std.path.join(outcome.log.dir, "final.md"))? == outcome.final_text
     }
 }
 

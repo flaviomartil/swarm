@@ -1,83 +1,256 @@
-/// Testes de parsing/reparo de JSON do plano (puros, sem rede).
+/// Testes da validação do plano, do catálogo e das funções de extração de JSON (puros).
 namespace swarm
 
-test "plano JSON puro é interpretado" {
-    let text = r#"{"complexity": "medium", "workers": [{"role": "analista", "prompt": "analise X", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "ok"}"#
-    let plan = swarm.parse_plan(text, "tarefa original", 6)
-    assert plan.complexity == "medium"
+priv fn test_catalog() -> std.Vec<swarm.CatalogEntry> {
+    let c = std.Vec.new<swarm.CatalogEntry>()
+    c.push(swarm.CatalogEntry { provider: "adaption", model: "glm-5.2", tags: ["planner", "synth"], notes: std.Option.Some { value: "raciocínio" } })
+    c.push(swarm.CatalogEntry { provider: "adaption", model: "deepseek-v4.1-flash-1017", tags: ["worker"], notes: std.Option.None })
+    c.push(swarm.CatalogEntry { provider: "adaption", model: "qwen4-35b-a3b", tags: ["worker", "fast"], notes: std.Option.None })
+    c.push(swarm.CatalogEntry { provider: "openrouter", model: "or-fast", tags: ["worker"], notes: std.Option.None })
+    c
+}
+
+test "validate_plan_json aceita JSON válido com 1 worker" {
+    let catalog = test_catalog()
+    let raw = r#"{"workers":[{"role":"analista","subtask":"analise X","provider":"adaption","model":"deepseek-v4.1-flash-1017"}]}"#
+    let plan = swarm.validate_plan_json(raw, 6, catalog, "adaption")?
     assert plan.workers.len() == 1
     assert plan.workers[0].role == "analista"
-    assert plan.workers[0].prompt == "analise X"
+    assert plan.workers[0].subtask == "analise X"
+    assert plan.workers[0].provider == "adaption"
     assert plan.workers[0].model == "deepseek-v4.1-flash-1017"
-    assert plan.review == false
     assert plan.fallback == false
+    assert plan.synth_provider is std.Option.None
+    assert plan.synth_model is std.Option.None
 }
 
-test "glm-5.3-flash vindo do planejador vira o worker padrão" {
-    let text = r#"{"complexity": "medium", "workers": [{"role": "a", "prompt": "p", "model": "glm-5.3-flash"}, {"role": "b", "prompt": "q", "model": "qwen4-35b-a3b"}, {"role": "c", "prompt": "r", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "r"}"#
-    let plan = swarm.parse_plan(text, "tarefa", 6)
-    assert plan.workers.len() == 3
-    assert plan.workers[0].model == swarm.DEFAULT_WORKER_MODEL
-    assert plan.workers[1].model == "qwen4-35b-a3b"
-    assert plan.workers[2].model == "deepseek-v4.1-flash-1017"
+test "validate_plan_json aceita workers de múltiplos providers e síntese própria" {
+    let catalog = test_catalog()
+    let raw = r#"{"workers":[{"role":"a","subtask":"s1","provider":"adaption","model":"deepseek-v4.1-flash-1017"},{"role":"b","subtask":"s2","provider":"openrouter","model":"or-fast"}],"synth_provider":"adaption","synth_model":"glm-5.2"}"#
+    let plan = swarm.validate_plan_json(raw, 6, catalog, "adaption")?
+    assert plan.workers.len() == 2
+    assert plan.workers[0].provider == "adaption"
+    assert plan.workers[1].provider == "openrouter"
+    assert plan.workers[1].model == "or-fast"
+    assert plan.synth_provider == std.Option.Some { value: "adaption" }
+    assert plan.synth_model == std.Option.Some { value: "glm-5.2" }
 }
 
-test "cerca ```json e texto ao redor são tolerados" {
-    let text = "Aqui está o plano:\n```json\n{\"complexity\": \"simple\", \"workers\": [{\"role\": \"a\", \"prompt\": \"p\", \"model\": \"qwen4-35b-a3b\"}], \"review\": false, \"reason\": \"r\"}\n```\nEspero ter ajudado!"
-    let plan = swarm.parse_plan(text, "tarefa", 6)
-    assert plan.fallback == false
+test "validate_plan_json tolera cerca ```json e texto ao redor" {
+    let catalog = test_catalog()
+    let text = "Aqui está o plano:\n```json\n{\"workers\": [{\"role\": \"a\", \"subtask\": \"p\", \"provider\": \"adaption\", \"model\": \"qwen4-35b-a3b\"}]}\n```\nEspero ter ajudado!"
+    let plan = swarm.validate_plan_json(text, 6, catalog, "adaption")?
     assert plan.workers.len() == 1
     assert plan.workers[0].model == "qwen4-35b-a3b"
 }
 
-test "vírgula sobrando antes de } e ] é removida" {
-    let text = r#"{"complexity": "medium", "workers": [{"role": "a", "prompt": "p", "model": "deepseek-v4.1-flash-1017",},], "review": true, "reason": "r",}"#
-    let plan = swarm.parse_plan(text, "tarefa", 6)
-    assert plan.fallback == false
+test "validate_plan_json remove vírgula sobrando antes de } e ]" {
+    let catalog = test_catalog()
+    let raw = r#"{"workers": [{"role": "a", "subtask": "p", "provider": "adaption", "model": "deepseek-v4.1-flash-1017",},],}"#
+    let plan = swarm.validate_plan_json(raw, 6, catalog, "adaption")?
     assert plan.workers.len() == 1
-    assert plan.review == true
 }
 
-test "JSON irrecuperável cai no fallback de 1 worker" {
-    let plan = swarm.parse_plan("não é json nenhum", "tarefa original", 6)
-    assert plan.fallback == true
+test "validate_plan_json rejeita saída sem JSON e JSON inválido" {
+    let catalog = test_catalog()
+    let none: std.Result<swarm.Plan, swarm.PlanValidationError> = try swarm.validate_plan_json("não é json nenhum", 6, catalog, "adaption")
+    assert none is std.Result.Err
+    match none {
+        std.Result.Err(e) => assert e.errors[0].contains("objeto JSON"),
+        _ => assert false,
+    }
+    let bad: std.Result<swarm.Plan, swarm.PlanValidationError> = try swarm.validate_plan_json("{quebrado", 6, catalog, "adaption")
+    assert bad is std.Result.Err
+}
+
+test "validate_plan_json rejeita workers vazio" {
+    let catalog = test_catalog()
+    let res: std.Result<swarm.Plan, swarm.PlanValidationError> = try swarm.validate_plan_json(r#"{"workers":[]}"#, 6, catalog, "adaption")
+    assert res is std.Result.Err
+    match res {
+        std.Result.Err(e) => assert e.errors[0].contains("ao menos 1"),
+        _ => assert false,
+    }
+}
+
+test "validate_plan_json rejeita workers acima de max_workers" {
+    let catalog = test_catalog()
+    let raw = r#"{"workers":[{"role":"a","subtask":"1","provider":"adaption","model":"deepseek-v4.1-flash-1017"},{"role":"b","subtask":"2","provider":"adaption","model":"deepseek-v4.1-flash-1017"}]}"#
+    let res: std.Result<swarm.Plan, swarm.PlanValidationError> = try swarm.validate_plan_json(raw, 1, catalog, "adaption")
+    assert res is std.Result.Err
+    match res {
+        std.Result.Err(e) => assert e.errors[0].contains("acima do máximo"),
+        _ => assert false,
+    }
+}
+
+test "validate_plan_json rejeita campos faltando e lista todos os erros" {
+    let catalog = test_catalog()
+    let raw = r#"{"workers":[{"role":"a","subtask":"s"},{"subtask":"s2","model":"deepseek-v4.1-flash-1017"}]}"#
+    let res: std.Result<swarm.Plan, swarm.PlanValidationError> = try swarm.validate_plan_json(raw, 6, catalog, "adaption")
+    assert res is std.Result.Err
+    match res {
+        std.Result.Err(e) => {
+            assert e.errors.len() >= 2
+            let joined = std.text.join(e.errors, " | ")
+            assert joined.contains("model")
+            assert joined.contains("role")
+        },
+        _ => assert false,
+    }
+}
+
+test "validate_plan_json rejeita campo com tipo errado" {
+    let catalog = test_catalog()
+    let not_array: std.Result<swarm.Plan, swarm.PlanValidationError> = try swarm.validate_plan_json(r#"{"workers":"não-array"}"#, 6, catalog, "adaption")
+    assert not_array is std.Result.Err
+    match not_array {
+        std.Result.Err(e) => assert e.errors[0].contains("array"),
+        _ => assert false,
+    }
+    let bad_role: std.Result<swarm.Plan, swarm.PlanValidationError> = try swarm.validate_plan_json(
+        r#"{"workers":[{"role":42,"subtask":"s","model":"deepseek-v4.1-flash-1017"}]}"#, 6, catalog, "adaption")
+    assert bad_role is std.Result.Err
+    match bad_role {
+        std.Result.Err(e) => assert e.errors[0].contains("string"),
+        _ => assert false,
+    }
+}
+
+test "validate_plan_json rejeita provider/model desconhecido e lista os modelos válidos" {
+    let catalog = test_catalog()
+    let raw = r#"{"workers":[{"role":"a","subtask":"s","provider":"adaption","model":"fantasma-9"}]}"#
+    let res: std.Result<swarm.Plan, swarm.PlanValidationError> = try swarm.validate_plan_json(raw, 6, catalog, "adaption")
+    assert res is std.Result.Err
+    match res {
+        std.Result.Err(e) => {
+            assert e.errors[0].contains("fantasma-9")
+            assert e.errors[0].contains("adaption/glm-5.2")
+            assert e.errors[0].contains("openrouter/or-fast")
+        },
+        _ => assert false,
+    }
+    let bad_provider = r#"{"workers":[{"role":"a","subtask":"s","provider":"fantasma","model":"glm-5.2"}]}"#
+    let res2: std.Result<swarm.Plan, swarm.PlanValidationError> = try swarm.validate_plan_json(bad_provider, 6, catalog, "adaption")
+    assert res2 is std.Result.Err
+}
+
+test "validate_plan_json usa default_provider quando o worker omite provider" {
+    let catalog = test_catalog()
+    let raw = r#"{"workers":[{"role":"a","subtask":"s","model":"deepseek-v4.1-flash-1017"}]}"#
+    let plan = swarm.validate_plan_json(raw, 6, catalog, "adaption")?
+    assert plan.workers[0].provider == "adaption"
+}
+
+test "validate_plan_json com catálogo vazio aceita qualquer provider/model" {
+    let empty = std.Vec.new<swarm.CatalogEntry>()
+    let raw = r#"{"workers":[{"role":"a","subtask":"s","provider":"qualquer","model":"coisa"}],"synth_provider":"outro","synth_model":"x"}"#
+    let plan = swarm.validate_plan_json(raw, 6, empty, "adaption")?
+    assert plan.workers[0].provider == "qualquer"
+    assert plan.synth_model == std.Option.Some { value: "x" }
+}
+
+test "validate_plan_json valida synth_provider/synth_model contra o catálogo" {
+    let catalog = test_catalog()
+    let bad = r#"{"workers":[{"role":"a","subtask":"s","provider":"adaption","model":"deepseek-v4.1-flash-1017"}],"synth_provider":"adaption","synth_model":"fantasma"}"#
+    let res: std.Result<swarm.Plan, swarm.PlanValidationError> = try swarm.validate_plan_json(bad, 6, catalog, "adaption")
+    assert res is std.Result.Err
+    match res {
+        std.Result.Err(e) => assert e.errors[0].contains("síntese"),
+        _ => assert false,
+    }
+    // synth_provider null/absente cai no default_provider
+    let ok = r#"{"workers":[{"role":"a","subtask":"s","provider":"adaption","model":"deepseek-v4.1-flash-1017"}],"synth_provider":null,"synth_model":"glm-5.2"}"#
+    let plan = swarm.validate_plan_json(ok, 6, catalog, "adaption")?
+    assert plan.synth_provider is std.Option.None
+    assert plan.synth_model == std.Option.Some { value: "glm-5.2" }
+}
+
+test "validate_plan_json preserva complexity, review e reason opcionais" {
+    let catalog = test_catalog()
+    let raw = r#"{"complexity":"complex","workers":[{"role":"a","subtask":"s","provider":"adaption","model":"deepseek-v4.1-flash-1017"}],"review":true,"reason":"porque sim"}"#
+    let plan = swarm.validate_plan_json(raw, 6, catalog, "adaption")?
+    assert plan.complexity == "complex"
+    assert plan.review
+    assert plan.reason == "porque sim"
+}
+
+test "fallback_plan tem 1 worker com a tarefa original" {
+    let plan = swarm.fallback_plan("tarefa original", "motivo")
+    assert plan.fallback
     assert plan.workers.len() == 1
-    assert plan.workers[0].prompt == "tarefa original"
+    assert plan.workers[0].subtask == "tarefa original"
     assert plan.workers[0].model == swarm.DEFAULT_WORKER_MODEL
-    assert plan.reason != ""
+    assert plan.reason == "motivo"
 }
 
-test "cap de max_workers trunca workers extras" {
-    let text = r#"{"complexity": "complex", "workers": [{"role": "a", "prompt": "1"}, {"role": "b", "prompt": "2"}, {"role": "c", "prompt": "3"}, {"role": "d", "prompt": "4"}], "review": false, "reason": "r"}"#
-    let plan = swarm.parse_plan(text, "tarefa", 2)
-    assert plan.workers.len() == 2
+test "parse_model_choices interpreta provider:model, model do catálogo e lista" {
+    let catalog = test_catalog()
+    let both = swarm.parse_model_choices("openrouter:or-fast", catalog, "adaption")
+    assert both.len() == 1
+    assert both[0].provider == std.Option.Some { value: "openrouter" }
+    assert both[0].model == "or-fast"
+
+    // só model: resolvido no catálogo
+    let from_catalog = swarm.parse_model_choices("qwen4-35b-a3b", catalog, "adaption")
+    assert from_catalog.len() == 1
+    assert from_catalog[0].provider == std.Option.Some { value: "adaption" }
+
+    // só model fora do catálogo: cai no provider padrão
+    let fallback = swarm.parse_model_choices("modelo-novo", catalog, "adaption")
+    assert fallback.len() == 1
+    assert fallback[0].provider == std.Option.Some { value: "adaption" }
+    assert fallback[0].model == "modelo-novo"
+
+    // lista separada por vírgula com espaços e item vazio
+    let list = swarm.parse_model_choices(" or-fast , adaption:glm-5.2 ,", catalog, "adaption")
+    assert list.len() == 2
+    assert list[0].provider == std.Option.Some { value: "openrouter" }
+    assert list[1].model == "glm-5.2"
+    assert list[1].provider == std.Option.Some { value: "adaption" }
 }
 
-test "modelo ausente ou desconhecido vira deepseek-v4.1-flash-1017" {
-    let text = r#"{"complexity": "simple", "workers": [{"role": "a", "prompt": "p"}, {"role": "b", "prompt": "q", "model": "modelo-inexistente"}], "review": false, "reason": "r"}"#
-    let plan = swarm.parse_plan(text, "tarefa", 6)
-    assert plan.workers[0].model == swarm.DEFAULT_WORKER_MODEL
-    assert plan.workers[1].model == swarm.DEFAULT_WORKER_MODEL
+test "build_catalog inclui só providers utilizáveis" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let cfg = swarm.parse_config(r#"{
+          "providers": [
+            {"name": "com-chave", "base_url": "https://a", "api_key_env": "CATALOG_KEY", "models": [{"id": "m1", "tags": ["worker"]}]},
+            {"name": "sem-chave", "base_url": "https://b", "api_key_env": "CATALOG_FALTA", "models": [{"id": "m2"}]},
+            {"name": "local", "base_url": "http://127.0.0.1:11434/v1", "models": [{"id": "m3"}]}
+          ]
+        }"#
+        )?
+        std.sys.Env.Test.set("CATALOG_KEY", "valor")
+        let catalog = swarm.build_catalog(cfg)
+        assert catalog.len() == 2
+        assert swarm.catalog_has(catalog, "com-chave", "m1")
+        assert swarm.catalog_has(catalog, "local", "m3")
+        assert !swarm.catalog_has(catalog, "sem-chave", "m2")
+    }
 }
 
-test "role e prompt ausentes ganham padrões" {
-    let text = r#"{"complexity": "simple", "workers": [{"model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "r"}"#
-    let plan = swarm.parse_plan(text, "tarefa cheia", 6)
-    assert plan.workers[0].role == "worker-1"
-    assert plan.workers[0].prompt == "tarefa cheia"
+test "planner_prompt inclui catálogo, teto de workers e schema" {
+    let catalog = test_catalog()
+    let p = swarm.planner_prompt("tarefa", catalog, 6)
+    assert p.contains("adaption/glm-5.2")
+    assert p.contains("openrouter/or-fast")
+    assert p.contains("[worker]")
+    assert p.contains("— raciocínio")
+    assert p.contains("de 1 até 6")
+    assert p.contains("quanto é 2 + 2?")
+    assert p.contains("\"subtask\"")
+    assert p.contains("synth_provider")
 }
 
-test "complexity inválida vira medium" {
-    let text = r#"{"complexity": "enormous", "workers": [{"role": "a", "prompt": "p", "model": "deepseek-v4.1-flash-1017"}], "review": false, "reason": "r"}"#
-    let plan = swarm.parse_plan(text, "tarefa", 6)
-    assert plan.complexity == "medium"
-}
-
-test "workers ausente vira 1 worker com a tarefa original" {
-    let text = r#"{"complexity": "simple", "review": false, "reason": "r"}"#
-    let plan = swarm.parse_plan(text, "tarefa base", 6)
-    assert plan.workers.len() == 1
-    assert plan.workers[0].prompt == "tarefa base"
+test "planner_retry_prompt reenvia o pedido com os erros concretos" {
+    let errors = std.Vec.new<str>()
+    errors.push("erro um")
+    errors.push("erro dois")
+    let p = swarm.planner_retry_prompt("PROMPT-ORIGINAL", "SAÍDA-ANTERIOR", errors)
+    assert p.contains("PROMPT-ORIGINAL")
+    assert p.contains("SAÍDA-ANTERIOR")
+    assert p.contains("erro um")
+    assert p.contains("erro dois")
 }
 
 test "swarm.extract_json acha o primeiro objeto" {

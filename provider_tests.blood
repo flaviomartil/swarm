@@ -1,6 +1,5 @@
 /// Testes do provider: FakeProvider offline e fallback content/reasoning do Adaption via stub HTTP.
 namespace swarm
-
 test "fake registra chamadas e consome o script por modelo" {
     let calls = std.sync.Shared.new_mutex<std.Vec<swarm.RecordedCall>>([])
     defer std.sync.Shared.release_mutex(move calls)
@@ -18,7 +17,6 @@ test "fake registra chamadas e consome o script por modelo" {
     let n = std.sync.Shared.with_mutex(calls, { c => c.len() })
     assert n == 3
 }
-
 test "fake devolve erro scriptado" {
     let calls = std.sync.Shared.new_mutex<std.Vec<swarm.RecordedCall>>([])
     defer std.sync.Shared.release_mutex(move calls)
@@ -30,7 +28,6 @@ test "fake devolve erro scriptado" {
         assert res is std.Result.Err
     }
 }
-
 test "adaption usa reasoning_content quando content é null" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/api/v1/chat/completions", 200, r#"{"choices": [{"message": {"content": null, "reasoning_content": "pensamento completo"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}"#)
@@ -43,7 +40,6 @@ test "adaption usa reasoning_content quando content é null" {
         }
     }
 }
-
 test "adaption prefere content não vazio e tolera reasoning ausente" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/api/v1/chat/completions", 200, r#"{"choices": [{"message": {"content": "resposta direta", "reasoning_content": "rascunho"}}], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}}"#)
@@ -54,7 +50,6 @@ test "adaption prefere content não vazio e tolera reasoning ausente" {
         }
     }
 }
-
 test "adaption trata http 429 como RateLimited" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/api/v1/chat/completions", 429, r#"{"error": "rate limit"}"#)
@@ -67,7 +62,6 @@ test "adaption trata http 429 como RateLimited" {
         }
     }
 }
-
 test "adaption trata resposta sem content nem reasoning como BadResponse" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/api/v1/chat/completions", 200, r#"{"choices": [{"message": {"content": null}}], "usage": null}"#)
@@ -78,5 +72,307 @@ test "adaption trata resposta sem content nem reasoning como BadResponse" {
                 _ => assert false,
             }
         }
+    }
+}
+
+// ---- multi-provider: body JSON, alvos de transporte, classificação TLS, registry, check ----
+test "build_chat_body omite max_tokens quando send_max_tokens é false" {
+    let body = swarm.build_chat_body("m", "p", 100, "max_tokens", false)
+    assert body.get_view("max_tokens") is std.Option.None
+    assert body.get_view("model") is std.Option.Some
+    match body.get_view("messages") {
+        std.Option.Some { value } => {
+            assert value.is_array()
+            assert value.len() == 1
+        },
+        std.Option.None => assert false,
+    }
+}
+test "build_chat_body usa max_tokens_field configurável" {
+    let body = swarm.build_chat_body("m", "p", 100, "max_completion_tokens", true)
+    assert body.get_view("max_tokens") is std.Option.None
+    let field = body.get_view("max_completion_tokens") ?? assert false
+    assert field.as_u64() == std.Option.Some { value: 100 }
+}
+test "build_chat_body usa max_tokens por padrão" {
+    let body = swarm.build_chat_body("m", "p", 64, "max_tokens", true)
+    let field = body.get_view("max_tokens") ?? assert false
+    assert field.as_u64() == std.Option.Some { value: 64 }
+}
+test "upstream_origin e base_path extraem origem e path da base_url" {
+    assert swarm.upstream_origin("https://api.prod.adaptionlabs.ai/api/v1") == "https://api.prod.adaptionlabs.ai"
+    assert swarm.base_path("https://api.prod.adaptionlabs.ai/api/v1") == "/api/v1"
+    assert swarm.upstream_origin("https://h:8443/x") == "https://h:8443"
+    assert swarm.base_path("https://h:8443/x") == "/x"
+    assert swarm.base_path("https://h") == ""
+    assert swarm.upstream_origin("https://h") == "https://h"
+}
+test "proxy_target roteia pelo proxy local com X-Swarm-Upstream" {
+    let cfg = swarm.default_config()
+    let p = swarm.find_provider(cfg, "adaption") ?? assert false
+    let target = swarm.proxy_target(p, std.Option.Some { value: "chave" }, 8787)
+    assert target.url == "http://127.0.0.1:8787/api/v1/chat/completions"
+    assert target.headers.len() == 1
+    assert target.headers[0].0 == "X-Swarm-Upstream"
+    assert target.headers[0].1 == "https://api.prod.adaptionlabs.ai"
+    assert target.api_key is std.Option.Some
+    assert target.send_max_tokens
+}
+test "direct_target aponta para a base_url direta sem header de proxy" {
+    let cfg = swarm.default_config()
+    let p = swarm.find_provider(cfg, "adaption") ?? assert false
+    let target = swarm.direct_target(p, std.Option.None)
+    assert target.url == "https://api.prod.adaptionlabs.ai/api/v1/chat/completions"
+    assert target.headers.len() == 0
+    assert target.api_key is std.Option.None
+}
+test "proxy_target preserva headers extras do provider" {
+    let headers = std.Vec.new<(str, str)>()
+    headers.push(("X-Title", "swarm"))
+    let p = swarm.ProviderConfig { name: "x", base_url: "https://x.ai/v1", headers: headers }
+    let target = swarm.proxy_target(p, std.Option.None, 9999)
+    assert target.url == "http://127.0.0.1:9999/v1/chat/completions"
+    assert target.headers.len() == 2
+    assert target.headers[0].0 == "X-Title"
+    assert target.headers[1].0 == "X-Swarm-Upstream"
+    assert target.headers[1].1 == "https://x.ai"
+}
+test "is_tlsish classifica erros de handshake TLS" {
+    assert swarm.is_tlsish("tls handshake failure")
+    assert swarm.is_tlsish("Received Alert: Protocol Version")
+    assert swarm.is_tlsish("unsupported ServerHello")
+    assert swarm.is_tlsish("peer selected TLS version 1.2")
+    assert !swarm.is_tlsish("connection refused")
+    assert !swarm.is_tlsish("timeout de transporte")
+    assert !swarm.is_tlsish("dns example.com: não resolvido")
+}
+test "Provider.Http posta para o alvo com bearer, headers extras e max_completion_tokens" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices": [{"message": {"content": "feito"}}], "usage": null}"#)
+        let headers = std.Vec.new<(str, str)>()
+        headers.push(("X-Title", "swarm-test"))
+        let target = swarm.CallTarget {
+            url: "http://local/v1/chat/completions",
+            api_key: std.Option.Some { value: "chave-falsa" },
+            headers: headers,
+            max_tokens_field: "max_completion_tokens",
+            send_max_tokens: true,
+        }
+        provide { swarm.Provider.Http(target) } {
+            let res = swarm.Provider.complete(swarm.CompletionRequest { model: "m", prompt: "p", max_tokens: 42 })?
+            assert res.content == "feito"
+        }
+    }
+}
+test "registry auto cai para o proxy local quando o direct falha com TLS" {
+    provide { std.sys.Host } {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ADAPTION_API_KEY", "chave-falsa")
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_error(http.Method.Post, http.StubMatch.Url { url: "https://api.prod.adaptionlabs.ai/api/v1/chat/completions" }, http.RequestError.Tls { kind: http.TlsErrorKind.Handshake, detail: "peer only speaks tls 1.2" })
+            http.ClientStubCtrl.on(http.Method.Post, http.StubMatch.Url { url: "http://127.0.0.1:8787/api/v1/chat/completions" }, 200, r#"{"choices": [{"message": {"content": "via proxy"}}], "usage": null}"#)
+            let routes = swarm.build_routes(swarm.default_config())
+            provide { swarm.Provider.Registry(routes, "adaption") } {
+                let res = swarm.Provider.complete(swarm.CompletionRequest { model: "glm-5.2", prompt: "oi", max_tokens: 10 })?
+                assert res.content == "via proxy"
+            }
+        }
+    }
+    }
+}
+test "registry auto usa direct quando o TLS 1.3 funciona" {
+    provide { std.sys.Host } {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ADAPTION_API_KEY", "chave-falsa")
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(http.Method.Post, http.StubMatch.Url { url: "https://api.prod.adaptionlabs.ai/api/v1/chat/completions" }, 200, r#"{"choices": [{"message": {"content": "direto"}}], "usage": null}"#)
+            let p = swarm.ProviderConfig {
+                name: "adaption",
+                base_url: "https://api.prod.adaptionlabs.ai/api/v1",
+                api_key_env: std.Option.Some { value: "ADAPTION_API_KEY" },
+                transport: .Auto,
+            }
+            let providers = swarm.ProvidersConfig { default_provider: "adaption", providers: [p] }
+            let routes = swarm.build_routes(providers)
+            provide { swarm.Provider.Registry(routes, "adaption") } {
+                let res = swarm.Provider.complete(swarm.CompletionRequest { model: "m", prompt: "p", max_tokens: 10 })?
+                assert res.content == "direto"
+            }
+        }
+    }
+    }
+}
+test "registry tls12-proxy chama pelo loopback" {
+    provide { std.sys.Host } {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ADAPTION_API_KEY", "chave-falsa")
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(http.Method.Post, http.StubMatch.Url { url: "http://127.0.0.1:8787/api/v1/chat/completions" }, 200, r#"{"choices": [{"message": {"content": "ok loopback"}}], "usage": null}"#)
+            let routes = swarm.build_routes(swarm.default_config())
+            provide { swarm.Provider.Registry(routes, "adaption") } {
+                let res = swarm.Provider.complete(swarm.CompletionRequest { model: "m", prompt: "p", max_tokens: 10 })?
+                assert res.content == "ok loopback"
+            }
+        }
+    }
+    }
+}
+test "registry auto com base http:// vai direto sem tentar TLS" {
+    provide { std.sys.Host } {
+    provide { std.sys.Env.Test } {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(http.Method.Post, http.StubMatch.Url { url: "http://127.0.0.1:11434/v1/chat/completions" }, 200, r#"{"choices": [{"message": {"content": "ollama ok"}}], "usage": null}"#)
+            let p = swarm.ProviderConfig { name: "ollama", base_url: "http://127.0.0.1:11434/v1", transport: .Auto }
+            let providers = swarm.ProvidersConfig { default_provider: "ollama", providers: [p] }
+            let routes = swarm.build_routes(providers)
+            provide { swarm.Provider.Registry(routes, "ollama") } {
+                let res = swarm.Provider.complete(swarm.CompletionRequest { model: "local", prompt: "p", max_tokens: 10 })?
+                assert res.content == "ollama ok"
+            }
+        }
+    }
+    }
+}
+test "registry falha sem chave quando o provider exige" {
+    provide { std.sys.Host } {
+    provide { std.sys.Env.Test } {
+        provide { http.Client.Stub(.empty()) } {
+            let routes = swarm.build_routes(swarm.default_config())
+            provide { swarm.Provider.Registry(routes, "adaption") } {
+                let res: std.Result<swarm.CompletionResult, swarm.ProviderError> = try swarm.Provider.complete(swarm.CompletionRequest { model: "m", prompt: "p", max_tokens: 10 })
+                match res {
+                    std.Result.Err(swarm.ProviderError.Transport { detail }) => assert detail.contains("chave de API"),
+                    _ => assert false,
+                }
+            }
+        }
+    }
+    }
+}
+test "registry resolve provider por provider_name" {
+    provide { std.sys.Host } {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PROBE_KEY", "chave-falsa")
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(http.Method.Post, http.StubMatch.Url { url: "https://segundo.example.com/v1/chat/completions" }, 200, r#"{"choices": [{"message": {"content": "do segundo"}}], "usage": null}"#)
+            let primeiro = swarm.ProviderConfig { name: "primeiro", base_url: "https://primeiro.example.com/v1" }
+            let segundo = swarm.ProviderConfig { name: "segundo", base_url: "https://segundo.example.com/v1", api_key_env: std.Option.Some { value: "PROBE_KEY" } }
+            let providers = swarm.ProvidersConfig { default_provider: "primeiro", providers: [primeiro, segundo] }
+            let routes = swarm.build_routes(providers)
+            provide { swarm.Provider.Registry(routes, "primeiro") } {
+                let res = swarm.Provider.complete(swarm.CompletionRequest { model: "m", prompt: "p", max_tokens: 10, provider_name: std.Option.Some { value: "segundo" } })?
+                assert res.content == "do segundo"
+                let unknown: std.Result<swarm.CompletionResult, swarm.ProviderError> = try swarm.Provider.complete(swarm.CompletionRequest { model: "m", prompt: "p", max_tokens: 10, provider_name: std.Option.Some { value: "fantasma" } })
+                match unknown {
+                    std.Result.Err(swarm.ProviderError.Transport { detail }) => assert detail.contains("fantasma"),
+                    _ => assert false,
+                }
+            }
+        }
+    }
+    }
+}
+test "check_provider relata OK com latência e contagem de modelos" {
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/api/v1/models", 200, r#"{"data": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}"#)
+            let p = swarm.ProviderConfig { name: "ok-provider", base_url: "https://x/api/v1", transport: .Direct }
+            let result = swarm.check_provider(p, std.Option.None, 8787)
+            assert result.ok
+            assert result.transport_used == "direct"
+            assert result.model_count == std.Option.Some { value: 3 }
+            assert result.detail == ""
+        }
+    }
+}
+test "check_provider relata FAIL em status http e sem contagem" {
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/v1/models", 401, r#"{"error": "unauthorized"}"#)
+            let p = swarm.ProviderConfig { name: "unauthorized", base_url: "https://x/v1", transport: .Direct }
+            let result = swarm.check_provider(p, std.Option.Some { value: "chave" }, 8787)
+            assert !result.ok
+            assert result.transport_used == "direct"
+            assert result.detail.contains("401")
+            assert result.model_count is std.Option.None
+        }
+    }
+}
+test "check_provider tls12-proxy vai pelo loopback e marca tls12-proxy" {
+    provide { std.sys.Host } {
+    provide { std.sys.Env.Test } {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/__health", 200, r#"{"status":"ok"}"#)
+            http.ClientStubCtrl.on_get("/api/v1/models", 200, r#"{"data": [{"id": "glm-5.2"}]}"#)
+            let p = swarm.ProviderConfig { name: "via-proxy", base_url: "https://api.prod.adaptionlabs.ai/api/v1", transport: .Tls12Proxy }
+            let result = swarm.check_provider(p, std.Option.Some { value: "chave" }, 8787)
+            assert result.ok
+            assert result.transport_used == "tls12-proxy"
+            assert result.model_count == std.Option.Some { value: 1 }
+        }
+    }
+    }
+}
+test "check_provider auto->direct quando o TLS funciona" {
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/v1/models", 200, r#"{"data": []}"#)
+            let p = swarm.ProviderConfig { name: "auto-ok", base_url: "https://x/v1", transport: .Auto }
+            let result = swarm.check_provider(p, std.Option.None, 8787)
+            assert result.ok
+            assert result.transport_used == "auto->direct"
+        }
+    }
+}
+test "check_provider auto cai para auto->tls12-proxy em erro TLS" {
+    provide { std.sys.Host } {
+    provide { std.sys.Env.Test } {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Url { url: "https://x/v1/models" }, http.RequestError.Tls { kind: http.TlsErrorKind.Protocol, detail: "protocol version not supported" })
+            http.ClientStubCtrl.on_get("/__health", 200, r#"{"status":"ok"}"#)
+            http.ClientStubCtrl.on_get("/v1/models", 200, r#"{"data": [{"id": "m"}]}"#)
+            let p = swarm.ProviderConfig { name: "auto-fallback", base_url: "https://x/v1", transport: .Auto }
+            let result = swarm.check_provider(p, std.Option.None, 8787)
+            assert result.ok
+            assert result.transport_used == "auto->tls12-proxy"
+            assert result.model_count == std.Option.Some { value: 1 }
+        }
+    }
+    }
+}
+
+// ---- DemoFake: provider offline determinístico do modo fake ----
+
+test "DemoFake: planejador devolve 1 worker para tarefa curta e 2 para tarefa longa" {
+    provide { swarm.Provider.DemoFake() } {
+        let short = swarm.Provider.complete(swarm.CompletionRequest { model: "m", prompt: "Você é o planejador do swarm.\n\nTarefa do usuário:\nquanto é 2 + 2?", max_tokens: 10 })?
+        assert short.content.contains("\"workers\"")
+        assert short.content.contains("\"provider\":\"fake\"")
+        assert !short.content.contains("pesquisador")
+        let long_prompt = "Você é o planejador do swarm.\n\nTarefa do usuário:\n${"x".repeat(300)}"
+        let long = swarm.Provider.complete(swarm.CompletionRequest { model: "m", prompt: long_prompt, max_tokens: 10 })?
+        assert long.content.contains("pesquisador")
+        assert long.content.contains("redator")
+        assert long.content.contains("\"synth_provider\":\"fake\"")
+    }
+}
+
+test "DemoFake: worker devolve análise simulada e sintetizador resposta estruturada" {
+    provide { swarm.Provider.DemoFake() } {
+        let w = swarm.Provider.complete(swarm.CompletionRequest {
+            model: "m",
+            prompt: "Você é um worker do swarm especializado em: contador.\n\nTarefa geral do usuário:\nsome os valores\n\nSua missão específica:\ntotalize as colunas\n\nEntregue apenas o resultado.",
+            max_tokens: 10,
+        })?
+        assert w.content.contains("Análise simulada")
+        assert w.content.contains("contador")
+        assert w.content.contains("totalize as colunas")
+        let s = swarm.Provider.complete(swarm.CompletionRequest {
+            model: "m",
+            prompt: "Você é o sintetizador do swarm.\n\nTarefa do usuário:\nsome tudo\n\nSaídas dos workers:\n## Parte 1\nx\n\nResponda apenas com a resposta final.",
+            max_tokens: 10,
+        })?
+        assert s.content.contains("Resposta final")
+        assert s.content.contains("modo offline fake")
     }
 }

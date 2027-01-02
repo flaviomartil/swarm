@@ -9,7 +9,43 @@ test "parse_pid interpreta pidfile" {
 }
 
 test "is_local_proxy reconhece o proxy padrão" {
-    assert swarm.is_local_proxy("http://127.0.0.1:8787/api/v1")
-    assert !swarm.is_local_proxy("https://api.prod.adaptionlabs.ai/api/v1")
-    assert !swarm.is_local_proxy("http://127.0.0.1:9999/api/v1")
+    provide { std.sys.Env.Test } {
+        assert swarm.is_local_proxy("http://127.0.0.1:8787/api/v1")
+        assert !swarm.is_local_proxy("https://api.prod.adaptionlabs.ai/api/v1")
+        assert !swarm.is_local_proxy("http://127.0.0.1:9999/api/v1")
+    }
+}
+
+test "proxy_port respeita SWARM_PROXY_PORT com parse seguro" {
+    provide { std.sys.Env.Test } {
+        assert swarm.proxy_port() == 8787
+        std.sys.Env.Test.set("SWARM_PROXY_PORT", "9999")
+        assert swarm.proxy_port() == 9999
+        std.sys.Env.Test.set("SWARM_PROXY_PORT", "não-numérico")
+        assert swarm.proxy_port() == 8787
+        std.sys.Env.Test.set("SWARM_PROXY_PORT", "")
+        assert swarm.proxy_port() == 8787
+        std.sys.Env.Test.set("SWARM_PROXY_PORT", "0")
+        assert swarm.proxy_port() == 8787
+        std.sys.Env.Test.set("SWARM_PROXY_PORT", "70000")
+        assert swarm.proxy_port() == 8787
+        std.sys.Env.Test.set("SWARM_PROXY_PORT", " 8788 ")
+        assert swarm.proxy_port() == 8788
+    }
+}
+
+test "health_url segue SWARM_PROXY_PORT" {
+    provide { std.sys.Env.Test } {
+        assert swarm.health_url() == "http://127.0.0.1:8787/__health"
+        std.sys.Env.Test.set("SWARM_PROXY_PORT", "9999")
+        assert swarm.health_url() == "http://127.0.0.1:9999/__health"
+    }
+}
+
+test "is_local_proxy segue SWARM_PROXY_PORT" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SWARM_PROXY_PORT", "9999")
+        assert swarm.is_local_proxy("http://127.0.0.1:9999/api/v1")
+        assert !swarm.is_local_proxy("http://127.0.0.1:8787/api/v1")
+    }
 }

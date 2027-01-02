@@ -1,4 +1,5 @@
-/// Engine do swarm: planejador -> workers em paralelo -> sintetizador -> revisão.
+/// Engine do swarm: planejador (com validação e retry) -> workers em paralelo ->
+/// sintetizador -> revisão.
 namespace swarm
 
 pub struct EngineConfig {
@@ -6,8 +7,17 @@ pub struct EngineConfig {
     /// Anexos de `--context`.
     pub context: std.Vec<swarm.ContextFile> = std.Vec.new(),
     pub planner_model: str,
-    pub synth_model: str,
-    pub worker_model_override: std.Option<str> = .None,
+    /// Provider das chamadas sem provider explícito (default do registry).
+    pub default_provider: str = "adaption",
+    /// Catálogo de modelos utilizáveis para validar o plano do planejador; vazio desliga
+    /// a checagem de provider/model conhecidos (modo fake e testes).
+    pub catalog: std.Vec<swarm.CatalogEntry> = std.Vec.new(),
+    /// Overrides de provider/model aplicados sobre os workers do plano, em round-robin
+    /// (`--worker-model`/`SWARM_WORKER_MODELS`); vazio = seguir o plano.
+    pub worker_overrides: std.Vec<swarm.ModelChoice> = std.Vec.new(),
+    /// Override do provider/model da síntese (e da revisão); None segue o plano, que cai
+    /// no modelo do planejador quando o planner não escolheu síntese própria.
+    pub synth_override: std.Option<swarm.ModelChoice> = .None,
     pub max_workers: u64 = 6,
     pub worker_timeout_s: u64 = 180,
     pub dry_run: bool = false,
@@ -23,6 +33,7 @@ pub struct EngineConfig {
 pub struct WorkerOutcome {
     pub index: u64,
     pub role: str,
+    pub provider: str,
     pub model: str,
     pub ok: bool,
     pub content: str,
@@ -45,6 +56,8 @@ pub struct RunOutcome {
 
 pub enum EngineError {
     AllWorkersFailed { detail: str },
+    /// O JSON do planejador falhou na validação nas 3 tentativas (1 inicial + 2 retries).
+    PlannerInvalid { detail: str },
     Io { detail: str },
     Cancelled { detail: str },
 }
@@ -53,24 +66,52 @@ fn io_failed(move context: str) -> EngineError {
     EngineError.Io { detail: context }
 }
 
-/// Regrava o modelo de todos os workers do plano com o `--worker-model` explícito,
-/// para que `plan.json` e o `--dry-run` mostrem o modelo que efetivamente rodaria.
-fn override_plan_workers(move plan: swarm.Plan, model: str) -> swarm.Plan {
+/// Aplica os overrides de flags/env sobre o plano validado: workers em round-robin e
+/// síntese. Assim `plan.json` e o `--dry-run` mostram o provider/model que efetivamente
+/// rodaria.
+fn apply_plan_overrides(move plan: swarm.Plan, cfg: view EngineConfig) -> swarm.Plan {
+    let no = cfg.worker_overrides.len()
     let workers = std.Vec.new<swarm.WorkerSpec>()
     let i = 0u64
     while i < plan.workers.len() {
         let w = plan.workers.get_view(i) ?? break
-        workers.push(swarm.WorkerSpec { role: w.role.clone(), prompt: w.prompt.clone(), model: model.clone() })
+        let provider = w.provider.clone()
+        let model = w.model.clone()
+        if no > 0u64 {
+            let choice = cfg.worker_overrides.get_view(i % no) ?? break
+            model = choice.model.clone()
+            if choice.provider is std.Option.Some { value: pn } {
+                provider = pn.clone()
+            }
+        }
+        workers.push(swarm.WorkerSpec { role: w.role.clone(), subtask: w.subtask.clone(), provider: provider, model: model })
         i += 1
     }
-    swarm.Plan { complexity: plan.complexity.clone(), workers: workers, review: plan.review, reason: plan.reason.clone(), fallback: plan.fallback }
+    let synth_provider = plan.synth_provider
+    let synth_model = plan.synth_model
+    if cfg.synth_override is std.Option.Some { value: choice } {
+        synth_model = std.Option.Some { value: choice.model.clone() }
+        if choice.provider is std.Option.Some { value: pn } {
+            synth_provider = std.Option.Some { value: pn.clone() }
+        }
+    }
+    swarm.Plan {
+        complexity: plan.complexity.clone(),
+        workers: workers,
+        review: plan.review,
+        reason: plan.reason.clone(),
+        fallback: plan.fallback,
+        synth_provider: synth_provider,
+        synth_model: synth_model,
+    }
 }
 
 /// Uma chamada ao provider com retry exponencial (até `cfg.retry_attempts` tentativas)
 /// em 429, 5xx, timeouts e erros de transporte, sem iniciar nova tentativa depois
-/// de `cfg.retry_budget_s`. Devolve o resultado e o uso da
-/// chamada (com o número de tentativas); falhas não devolvem uso.
-fn call_llm(cfg: EngineConfig, stage: str, model: str, prompt: str, max_tokens: u64) -> (swarm.CompletionResult, swarm.CallUsage)
+/// de `cfg.retry_budget_s`. `provider_name` None usa o provider padrão do registry.
+/// Devolve o resultado e o uso da chamada (com o número de tentativas); falhas não
+/// devolvem uso.
+fn call_llm(cfg: EngineConfig, stage: str, provider_name: std.Option<str>, model: str, prompt: str, max_tokens: u64) -> (swarm.CompletionResult, swarm.CallUsage)
   needs { swarm.Provider, std.sys.Clock }
   fails { swarm.ProviderError }
 {
@@ -79,7 +120,7 @@ fn call_llm(cfg: EngineConfig, stage: str, model: str, prompt: str, max_tokens: 
     let max_attempts = std.num.max(cfg.retry_attempts, 1u64)
     loop {
         attempt += 1
-        let req = swarm.CompletionRequest { model: model.clone(), prompt: prompt.clone(), max_tokens: max_tokens }
+        let req = swarm.CompletionRequest { model: model.clone(), prompt: prompt.clone(), max_tokens: max_tokens, provider_name: provider_name.clone() }
         let res: std.Result<swarm.CompletionResult, swarm.ProviderError> = try swarm.Provider.complete(req)
         match res {
             .Ok(value) => {
@@ -114,19 +155,23 @@ fn failed_call(stage: str, model: str, duration_ms: u64) -> swarm.CallUsage {
 }
 
 /// Executa um worker com timeout; nunca falha, converte tudo em `WorkerOutcome`.
+/// Usa o provider e o model do próprio worker no plano (ou do override já aplicado).
 fn run_worker(cfg: EngineConfig, spec: swarm.WorkerSpec, index: u64) -> WorkerOutcome
   needs { swarm.Provider, std.tasks.Tasks, std.sys.Clock }
 {
-    let model = match cfg.worker_model_override {
-        std.Option.Some { value } => value.clone(),
-        std.Option.None => spec.model.clone(),
+    let model = spec.model.clone()
+    let provider = spec.provider.clone()
+    let provider_name = if provider.trim().is_empty() {
+        std.Option<str>.None
+    } else {
+        std.Option.Some { value: provider.clone() }
     }
     let role = spec.role.clone()
-    let prompt = swarm.worker_prompt(spec.role, spec.prompt, swarm.task_with_context(cfg.task, cfg.context))
+    let prompt = swarm.worker_prompt(spec.role, spec.subtask, swarm.task_with_context(cfg.task, cfg.context))
     let timer = std.time.Timer.start()
     let result: std.Result<(swarm.CompletionResult, swarm.CallUsage), swarm.ProviderError> = try {
         std.Result.Ok(with_timeout(std.time.seconds(cfg.worker_timeout_s.to_i64())) {
-            call_llm(cfg, "worker", model, prompt, cfg.max_tokens_worker)?
+            call_llm(cfg, "worker", provider_name, model.clone(), prompt, cfg.max_tokens_worker)?
         })
     } catch {
         std.tasks.Timeout { .. } => std.Result.Err(swarm.ProviderError.Cancelled { detail: "worker estourou o timeout de ${cfg.worker_timeout_s}s" }),
@@ -138,6 +183,7 @@ fn run_worker(cfg: EngineConfig, spec: swarm.WorkerSpec, index: u64) -> WorkerOu
             WorkerOutcome {
                 index: index,
                 role: role,
+                provider: provider,
                 model: model,
                 ok: true,
                 content: res.content,
@@ -150,6 +196,7 @@ fn run_worker(cfg: EngineConfig, spec: swarm.WorkerSpec, index: u64) -> WorkerOu
         .Err(err) => WorkerOutcome {
             index: index,
             role: role,
+            provider: provider,
             model: model,
             ok: false,
             content: "",
@@ -165,6 +212,25 @@ fn emit(log: swarm.RunLog, kind: str, move data: std.json.Value) needs { std.sys
     swarm.RunLog.emit(log, kind, data) catch {
         std.sys.IoError { .. } => fail io_failed("falha ao gravar events.jsonl"),
     }
+}
+
+/// Evento `planner.attempt` no events.jsonl: uma linha por tentativa de planejamento,
+/// com ok e a lista de erros de validação (vazia no sucesso).
+fn emit_planner_attempt(log: swarm.RunLog, attempt: u64, ok: bool, errors: view std.Vec<str>, model: str, provider: str) needs { std.sys.Fs, std.sys.Clock } fails { EngineError } {
+    let data = std.json.object()
+    data.push("attempt", swarm.json_u64(attempt))
+    data.push("ok", swarm.json_bool(ok))
+    data.push("model", swarm.json_str(model))
+    data.push("provider", swarm.json_str(provider))
+    let items = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < errors.len() {
+        let e = errors.get_view(i) ?? break
+        std.buf.push(mut items, swarm.json_str(e.to_owned()))
+        i += 1
+    }
+    data.push("errors", std.json.Value.List { items: items })
+    swarm.emit(log, "planner.attempt", data.finish())?
 }
 
 /// Resultado degradado quando a síntese falha: as saídas dos workers, sem consolidar.
@@ -208,25 +274,55 @@ pub fn run(cfg: EngineConfig, move log: swarm.RunLog) -> RunOutcome
     }
     emit(log, "run_started", started.finish())?
 
-    // ---- planejador ----
+    // ---- planejador: até 3 tentativas (1 inicial + 2 retries de validação) ----
     let usage_calls = std.Vec.new<swarm.CallUsage>()
-    let p_prompt = swarm.planner_prompt(swarm.task_with_manifest(cfg.task, cfg.context))
-    let (plan, planner_usage) = match (try call_llm(cfg, "planner", cfg.planner_model, p_prompt, cfg.max_tokens_planner)) {
-        .Ok(value) => {
-            let (res, usage) = value
-            (swarm.parse_plan(res.content, cfg.task, cfg.max_workers), usage)
-        }
-        .Err(err) => {
-            let fb = swarm.fallback_plan(cfg.task, "planejador falhou após retries: ${swarm.ProviderError.detail(err)}")
-            let usage = swarm.CallUsage { stage: "planner", model: cfg.planner_model.clone(), prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, attempts: 0, duration_ms: 0, cost: .None }
-            (fb, usage)
+    let base_prompt = swarm.planner_prompt(swarm.task_with_manifest(cfg.task, cfg.context), cfg.catalog, cfg.max_workers)
+    let plan = swarm.fallback_plan(cfg.task, "nenhuma tentativa de planejamento")
+    let p_attempt = 0u64
+    let p_prompt = base_prompt.clone()
+    loop {
+        p_attempt += 1
+        let called = try call_llm(cfg, "planner", std.Option.None, cfg.planner_model.clone(), p_prompt.clone(), cfg.max_tokens_planner)
+        match called {
+            .Ok(value) => {
+                let (res, usage) = value
+                usage_calls.push(usage)
+                match (try swarm.validate_plan_json(res.content.clone(), cfg.max_workers, cfg.catalog, cfg.default_provider)) {
+                    .Ok(valid) => {
+                        swarm.emit_planner_attempt(log, p_attempt, true, std.Vec.new<str>(), cfg.planner_model, cfg.default_provider)?
+                        plan = valid
+                        break
+                    },
+                    .Err(ve) => {
+                        swarm.emit_planner_attempt(log, p_attempt, false, ve.errors, cfg.planner_model, cfg.default_provider)?
+                        if p_attempt >= 3u64 {
+                            let detail = std.text.join(ve.errors, "; ")
+                            let report = swarm.UsageReport.build(log.run_id, usage_calls)
+                            swarm.RunLog.write_usage(log, report) catch {
+                                std.sys.IoError { .. } => fail io_failed("falha ao gravar usage.json"),
+                            }
+                            let data = std.json.object()
+                            data.push("status", swarm.json_str("failed"))
+                            data.push("detail", swarm.json_str("plano do planejador inválido após 3 tentativas"))
+                            emit(log, "run_finished", data.finish())?
+                            fail EngineError.PlannerInvalid { detail: "plano do planejador inválido após 3 tentativas: $detail" }
+                        }
+                        p_prompt = swarm.planner_retry_prompt(base_prompt.clone(), res.content, ve.errors)
+                    },
+                }
+            },
+            .Err(err) => {
+                let detail = swarm.ProviderError.detail(err)
+                let call_errors = std.Vec.new<str>()
+                call_errors.push("chamada ao planejador falhou após retries: $detail")
+                swarm.emit_planner_attempt(log, p_attempt, false, call_errors, cfg.planner_model, cfg.default_provider)?
+                usage_calls.push(swarm.CallUsage { stage: "planner", model: cfg.planner_model.clone(), prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, attempts: 0, duration_ms: 0, cost: .None })
+                plan = swarm.fallback_plan(cfg.task, "planejador falhou após retries: $detail")
+                break
+            },
         }
     }
-    let plan = match cfg.worker_model_override {
-        std.Option.Some { value } => override_plan_workers(plan, value.clone()),
-        std.Option.None => plan,
-    }
-    usage_calls.push(planner_usage)
+    let plan = swarm.apply_plan_overrides(plan, cfg)
     swarm.RunLog.write_plan(log, plan) catch {
         std.sys.IoError { .. } => fail io_failed("falha ao gravar plan.json"),
     }
@@ -256,6 +352,7 @@ pub fn run(cfg: EngineConfig, move log: swarm.RunLog) -> RunOutcome
         let data = std.json.object()
         data.push("index", swarm.json_u64(i))
         data.push("role", swarm.json_str(w.role))
+        data.push("provider", swarm.json_str(w.provider))
         data.push("model", swarm.json_str(w.model))
         emit(log, "worker_started", data.finish())?
         i += 1
@@ -263,8 +360,8 @@ pub fn run(cfg: EngineConfig, move log: swarm.RunLog) -> RunOutcome
 
     let outcomes: std.Vec<WorkerOutcome> = std.tasks.for_n_bounded<WorkerOutcome>(n, n, |idx: u64| -> WorkerOutcome {
         let spec = match plan.workers.get_view(idx) {
-            std.Option.Some { value } => swarm.WorkerSpec { role: value.role.clone(), prompt: value.prompt.clone(), model: value.model.clone() },
-            std.Option.None => swarm.WorkerSpec { role: "worker", prompt: cfg.task.clone(), model: swarm.DEFAULT_WORKER_MODEL },
+            std.Option.Some { value } => swarm.WorkerSpec { role: value.role.clone(), subtask: value.subtask.clone(), provider: value.provider.clone(), model: value.model.clone() },
+            std.Option.None => swarm.WorkerSpec { role: "worker", subtask: cfg.task.clone(), provider: "", model: swarm.DEFAULT_WORKER_MODEL },
         }
         run_worker(cfg, spec, idx)
     })
@@ -329,8 +426,28 @@ pub fn run(cfg: EngineConfig, move log: swarm.RunLog) -> RunOutcome
     // ---- síntese (com passthrough para 1 worker sem revisão) ----
     // Daqui em diante há trabalho pronto: falha de síntese ou revisão degrada o
     // resultado em vez de descartá-lo.
+    // síntese: provider/model escolhidos no plano; sem escolha, cai no modelo do planejador
+    let synth_provider_name: std.Option<str> = match plan.synth_provider {
+        std.Option.Some { value: p } => {
+            if p.trim().is_empty() {
+                std.Option<str>.None
+            } else {
+                std.Option.Some { value: p.clone() }
+            }
+        },
+        std.Option.None => std.Option<str>.None,
+    }
+    let synth_model = match plan.synth_model {
+        std.Option.Some { value: m } => m.clone(),
+        std.Option.None => cfg.planner_model.clone(),
+    }
     let synth_data = std.json.object()
     synth_data.push("workers", swarm.json_u64(ok_count))
+    match synth_provider_name {
+        std.Option.Some { value: pn } => synth_data.push("provider", swarm.json_str(pn)),
+        std.Option.None => synth_data.push("provider", std.json.Value.Null),
+    }
+    synth_data.push("model", swarm.json_str(synth_model))
     emit(log, "synthesis_started", synth_data.finish())?
     let brief_task = swarm.task_with_names(cfg.task, cfg.context)
     let final_text = ""
@@ -357,17 +474,17 @@ pub fn run(cfg: EngineConfig, move log: swarm.RunLog) -> RunOutcome
         }
         let s_prompt = swarm.synth_prompt(brief_task, parts)
         let stage_timer = std.time.Timer.start()
-        match (try call_llm(cfg, "synthesis", cfg.synth_model, s_prompt, cfg.max_tokens_synth)) {
+        match (try call_llm(cfg, "synthesis", synth_provider_name, synth_model.clone(), s_prompt, cfg.max_tokens_synth)) {
             .Ok(value) => {
                 let (synth, synth_usage) = value
                 usage_calls.push(synth_usage)
                 final_text = synth.content
-            }
+            },
             .Err(err) => {
                 let detail = swarm.ProviderError.detail(err)
                 let note = "a síntese falhou ($detail); abaixo estão as saídas dos workers, sem consolidação nem revisão"
                 synth_failed = true
-                usage_calls.push(failed_call("synthesis", cfg.synth_model, stage_timer.elapsed_ms()))
+                usage_calls.push(failed_call("synthesis", synth_model.clone(), stage_timer.elapsed_ms()))
                 final_text = "> **AVISO:** $note.\n\n${concat_outputs(outcomes)}"
                 warning = std.Option.Some { value: note }
                 let data = std.json.object()
@@ -391,7 +508,7 @@ pub fn run(cfg: EngineConfig, move log: swarm.RunLog) -> RunOutcome
         emit(log, "review_started", std.json.Value.Null)?
         let r_prompt = swarm.review_prompt(brief_task, final_text)
         let stage_timer = std.time.Timer.start()
-        match (try call_llm(cfg, "review", cfg.synth_model, r_prompt, cfg.max_tokens_synth)) {
+        match (try call_llm(cfg, "review", synth_provider_name, synth_model.clone(), r_prompt, cfg.max_tokens_synth)) {
             .Ok(value) => {
                 let (reviewed, review_usage) = value
                 usage_calls.push(review_usage)
@@ -399,10 +516,10 @@ pub fn run(cfg: EngineConfig, move log: swarm.RunLog) -> RunOutcome
                 let r_data = std.json.object()
                 r_data.push("chars", swarm.json_u64(final_text.len()))
                 emit(log, "review_finished", r_data.finish())?
-            }
+            },
             .Err(err) => {
                 let detail = swarm.ProviderError.detail(err)
-                usage_calls.push(failed_call("review", cfg.synth_model, stage_timer.elapsed_ms()))
+                usage_calls.push(failed_call("review", synth_model.clone(), stage_timer.elapsed_ms()))
                 let note = "a revisão crítica falhou ($detail); abaixo está o rascunho da síntese, não revisado"
                 final_text = "> **AVISO:** $note.\n\n$final_text"
                 warning = std.Option.Some { value: note }

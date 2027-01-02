@@ -25,8 +25,25 @@ fn print_usage() -> u8 needs { std.sys.Stdio } {
     out_line("${swarm.USAGE}\n")
 }
 
-/// Resumo de uma execução no stderr.
+/// Resumo de uma execução no stderr, incluindo provider e model de cada worker e da síntese.
 fn print_summary(outcome: swarm.RunOutcome) needs { std.sys.Stdio } {
+    let plan = outcome.plan
+    let wi = 0u64
+    while wi < plan.workers.len() {
+        let w = plan.workers.get_view(wi) ?? break
+        let prov = if w.provider.trim().is_empty() { "padrão" } else { w.provider }
+        std.sys.Stdio.eprintln("worker ${wi + 1u64}: ${w.role} @ $prov/${w.model}")
+        wi += 1
+    }
+    match plan.synth_model {
+        std.Option.Some { value: m } => {
+            match plan.synth_provider {
+                std.Option.Some { value: pn } => std.sys.Stdio.eprintln("síntese: $pn/$m"),
+                std.Option.None => std.sys.Stdio.eprintln("síntese: padrão/$m"),
+            }
+        },
+        std.Option.None => std.sys.Stdio.eprintln("síntese: padrão (${swarm.DEFAULT_SYNTH_MODEL})"),
+    }
     let n = outcome.workers.len()
     let ok = 0u64
     let i = 0u64
@@ -80,77 +97,51 @@ fn read_text_file(path: str) -> std.Option<str> needs { std.sys.Fs, std.sys.Stdi
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("erro: não consegui ler o arquivo '$path'")
             return std.Option.None
-        }
+        },
         std.Malformed { .. } => {
             std.sys.Stdio.eprintln("erro: arquivo '$path' não é texto válido")
             return std.Option.None
-        }
+        },
     }
     std.Option.Some { value: text }
 }
 
-fn run_task(move task: str, move opts: swarm.CliOptions) -> u8
-  needs { std.sys.Host, std.tasks.Tasks, http.Client }
+/// Carrega a configuração de providers e aplica SWARM_BASE_URL; explica os erros no stderr.
+fn load_providers_or_fail() -> std.Option<swarm.ProvidersConfig> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = swarm.load_config() catch {
+        swarm.ConfigError.Malformed { detail } => {
+            std.sys.Stdio.eprintln("erro: providers.json inválido: $detail")
+            return std.Option.None
+        },
+        swarm.ConfigError.MissingApiKey => {
+            std.sys.Stdio.eprintln("erro: chave de API não encontrada")
+            return std.Option.None
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("erro: falha ao ler o arquivo de providers")
+            return std.Option.None
+        },
+    }
+    std.Option.Some { value: swarm.apply_env_overrides(cfg) }
+}
+
+/// Sai com o resultado da execução: resumo no stderr e, no stdout, o plano (dry-run) ou a
+/// resposta final / relatório JSON.
+fn finish_run(result: std.Result<swarm.RunOutcome, swarm.EngineError>, run_dir: str, move opts: swarm.CliOptions) -> u8
+  needs { std.sys.Stdio }
 {
-    let api_key = swarm.load_api_key() catch {
-        swarm.ConfigError.MissingApiKey => return fail_line("chave de API não encontrada; defina ADAPTION_API_KEY ou ~/.config/adaption/api_key"),
-        std.sys.IoError { .. } => return fail_line("falha ao ler ~/.config/adaption/api_key"),
-        std.Malformed { .. } => return fail_line("~/.config/adaption/api_key não é texto válido"),
-    }
-    let base_url = swarm.load_base_url()
-    let context = std.Vec.new<swarm.ContextFile>()
-    let i = 0u64
-    while i < opts.context_paths.len() {
-        let path = opts.context_paths[i].clone()
-        let content = match read_text_file(path) {
-            std.Option.Some { value } => value,
-            std.Option.None => return 1u8,
-        }
-        swarm.add_context(mut context, path, content)
-        i += 1
-    }
-
-    if swarm.is_local_proxy(base_url) {
-        let paths = swarm.default_paths()
-        swarm.ensure_running(paths) catch {
-            std.sys.IoError { .. } => return fail_line("falha de io ao acionar o proxy local"),
-            e => return fail_line("falha no proxy local: ${swarm.ProxyError.detail_str(e)}"),
-        }
-    }
-
-    let log = swarm.RunLog.create("${swarm.swarm_dir()}/runs", swarm.new_run_ids()) catch {
-        std.sys.IoError { .. } => return fail_line("falha ao criar diretório de log"),
-    }
-    let cfg = swarm.EngineConfig {
-        task: task,
-        context: context,
-        planner_model: opts.planner_model ?? swarm.DEFAULT_PLANNER_MODEL,
-        synth_model: opts.synth_model ?? swarm.DEFAULT_SYNTH_MODEL,
-        worker_model_override: opts.worker_model,
-        max_workers: opts.max_workers,
-        worker_timeout_s: opts.worker_timeout_s,
-        dry_run: opts.dry_run,
-    }
-    let run_dir = log.dir.clone()
-    let result: std.Result<swarm.RunOutcome, swarm.EngineError> = try {
-        std.Result.Ok(provide { swarm.Provider.Adaption(base_url, api_key) } {
-            swarm.run(cfg, log)?
-        })
-    } catch {
-        e => std.Result.Err(e),
-    }
     let outcome = match result {
         .Ok(value) => value,
         .Err(err) => {
             std.sys.Stdio.eprintln("erro: execução falhou; veja o log em $run_dir")
             return match err {
                 swarm.EngineError.AllWorkersFailed { detail } => fail_line(detail),
+                swarm.EngineError.PlannerInvalid { detail } => fail_line(detail),
                 swarm.EngineError.Io { detail } => fail_line(detail),
                 swarm.EngineError.Cancelled { detail } => fail_line(detail),
             }
-        }
+        },
     }
-
     if opts.dry_run {
         print_summary(outcome)
         if opts.json {
@@ -167,7 +158,6 @@ fn run_task(move task: str, move opts: swarm.CliOptions) -> u8
         }
         return 0u8
     }
-
     print_summary(outcome)
     if opts.json {
         let report = json_report(outcome)
@@ -199,6 +189,139 @@ fn json_report(move outcome: swarm.RunOutcome) -> JsonReport {
     }
 }
 
+/// Lê os anexos de contexto; em caso de erro já explica no stderr e devolve None.
+fn read_context_or_fail(paths: view std.Vec<str>) -> std.Option<std.Vec<swarm.ContextFile>>
+  needs { std.sys.Fs, std.sys.Stdio }
+{
+    let context = std.Vec.new<swarm.ContextFile>()
+    let i = 0u64
+    while i < paths.len() {
+        let path = paths[i].clone()
+        let content = match read_text_file(path) {
+            std.Option.Some { value } => value,
+            std.Option.None => return std.Option.None,
+        }
+        swarm.add_context(mut context, path, content)
+        i += 1
+    }
+    std.Option.Some { value: context }
+}
+
+/// Modo offline `--provider fake` / `SWARM_FAKE=1`: sem providers.json, sem chave, sem
+/// rede e sem proxy. O `Provider.DemoFake` responde o planejador com plano JSON válido,
+/// os workers com análises simuladas e a síntese com resposta estruturada.
+fn run_task_fake(move task: str, move opts: swarm.CliOptions, sel: swarm.ModelSelection, context: std.Vec<swarm.ContextFile>) -> u8
+  needs { std.sys.Host, std.tasks.Tasks }
+{
+    let empty_catalog = std.Vec.new<swarm.CatalogEntry>()
+    let worker_overrides = match sel.worker_models {
+        std.Option.Some { value: raw } => swarm.parse_model_choices(raw, empty_catalog, "fake"),
+        std.Option.None => std.Vec.new<swarm.ModelChoice>(),
+    }
+    let synth_override = swarm.first_model_choice(sel.synth_model, empty_catalog, "fake")
+    let log = swarm.RunLog.create("${swarm.swarm_dir()}/runs", swarm.new_run_ids()) catch {
+        std.sys.IoError { .. } => return fail_line("falha ao criar diretório de log"),
+    }
+    let cfg = swarm.EngineConfig {
+        task: task,
+        context: context,
+        planner_model: sel.planner_model,
+        default_provider: "fake",
+        catalog: empty_catalog,
+        worker_overrides: worker_overrides,
+        synth_override: synth_override,
+        max_workers: opts.max_workers,
+        worker_timeout_s: opts.worker_timeout_s,
+        dry_run: opts.dry_run,
+    }
+    let run_dir = log.dir.clone()
+    let result: std.Result<swarm.RunOutcome, swarm.EngineError> = try {
+        std.Result.Ok(provide { swarm.Provider.DemoFake() } {
+            swarm.run(cfg, log)?
+        })
+    } catch {
+        e => std.Result.Err(e),
+    }
+    finish_run(result, run_dir, opts)
+}
+
+fn run_task(move task: str, move opts: swarm.CliOptions) -> u8
+  needs { std.sys.Host, std.tasks.Tasks, http.Client }
+{
+    let sel = swarm.resolve_model_selection(opts)
+    let fake = swarm.fake_requested(opts.provider, std.sys.Env.var_non_empty("SWARM_FAKE"))
+    let context = match read_context_or_fail(opts.context_paths) {
+        std.Option.Some { value } => value,
+        std.Option.None => return 1u8,
+    }
+    if fake {
+        return run_task_fake(task, opts, sel, context)
+    }
+
+    let providers = match load_providers_or_fail() {
+        std.Option.Some { value } => value,
+        std.Option.None => return 1u8,
+    }
+    // `--provider NOME` troca o provider padrão da execução (ex.: openrouter)
+    let default_name = match opts.provider {
+        std.Option.Some { value: n } => n,
+        std.Option.None => providers.default_provider.clone(),
+    }
+    let p = match swarm.find_provider(providers, default_name) {
+        std.Option.Some { value } => value,
+        std.Option.None => return fail_line("provider '$default_name' não está configurado"),
+    }
+    let status = swarm.key_status(p) catch {
+        _ => return fail_line("falha ao inspecionar a chave de API do provider '$default_name'"),
+    }
+    if status is swarm.KeyStatus.Missing {
+        return fail_line("chave de API não encontrada para o provider '$default_name' (${swarm.key_hint(p)})")
+    }
+    let routes = swarm.build_routes(providers)
+    let default_route = match swarm.find_route(routes, default_name) {
+        std.Option.Some { value } => value,
+        std.Option.None => return fail_line("provider '$default_name' não está configurado"),
+    }
+    // rotas que passam (ou podem cair) no proxy local exigem ele no ar antes das chamadas
+    if swarm.route_needs_proxy(default_route) {
+        swarm.ensure_proxy() catch {
+            e => return fail_line("falha no proxy local: ${swarm.ProviderError.detail(e)}"),
+        }
+    }
+
+    let catalog = swarm.build_catalog(providers)
+    let worker_overrides = match sel.worker_models {
+        std.Option.Some { value: raw } => swarm.parse_model_choices(raw, catalog, default_name),
+        std.Option.None => std.Vec.new<swarm.ModelChoice>(),
+    }
+    let synth_override = swarm.first_model_choice(sel.synth_model, catalog, default_name)
+
+    let log = swarm.RunLog.create("${swarm.swarm_dir()}/runs", swarm.new_run_ids()) catch {
+        std.sys.IoError { .. } => return fail_line("falha ao criar diretório de log"),
+    }
+    let cfg = swarm.EngineConfig {
+        task: task,
+        context: context,
+        planner_model: sel.planner_model,
+        default_provider: default_name,
+        catalog: catalog,
+        worker_overrides: worker_overrides,
+        synth_override: synth_override,
+        max_workers: opts.max_workers,
+        worker_timeout_s: opts.worker_timeout_s,
+        dry_run: opts.dry_run,
+    }
+    let run_dir = log.dir.clone()
+    let result: std.Result<swarm.RunOutcome, swarm.EngineError> = try {
+        std.Result.Ok(provide { swarm.Provider.Registry(routes, default_name) } {
+            swarm.run(cfg, log)?
+        })
+    } catch {
+        e => std.Result.Err(e),
+    }
+    finish_run(result, run_dir, opts)
+}
+
 fn proxy_start_main() -> u8
   needs { std.sys.Host, http.Client }
 {
@@ -207,7 +330,7 @@ fn proxy_start_main() -> u8
         std.sys.IoError { .. } => return fail_line("falha de io ao acionar o proxy local"),
         e => return fail_line("falha ao iniciar o proxy: ${swarm.ProxyError.detail_str(e)}"),
     }
-    std.sys.Stdio.eprintln("proxy local em 127.0.0.1:${swarm.PROXY_PORT}: ok")
+    std.sys.Stdio.eprintln("proxy local em 127.0.0.1:${swarm.proxy_port()}: ok")
     0u8
 }
 
@@ -236,8 +359,8 @@ fn proxy_status_main() -> u8
     match st {
         swarm.ProxyStatus.Running { pid } => {
             match pid {
-                std.Option.Some { value } => std.sys.Stdio.eprintln("proxy local: rodando (pid $value, 127.0.0.1:${swarm.PROXY_PORT})"),
-                std.Option.None => std.sys.Stdio.eprintln("proxy local: rodando (127.0.0.1:${swarm.PROXY_PORT})"),
+                std.Option.Some { value } => std.sys.Stdio.eprintln("proxy local: rodando (pid $value, 127.0.0.1:${swarm.proxy_port()})"),
+                std.Option.None => std.sys.Stdio.eprintln("proxy local: rodando (127.0.0.1:${swarm.proxy_port()})"),
             }
             0u8
         }
@@ -246,6 +369,81 @@ fn proxy_status_main() -> u8
             1u8
         }
     }
+}
+
+/// `swarm providers list`: nome, base_url, transporte, status da chave e modelos com tags.
+/// Nunca imprime valores de chave.
+fn providers_list_main() -> u8
+  needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let providers = match load_providers_or_fail() {
+        std.Option.Some { value } => value,
+        std.Option.None => return 1u8,
+    }
+    let code = out_line("provider padrão: ${providers.default_provider}\n")
+    if code != 0u8 { return code }
+    let i = 0u64
+    while i < providers.providers.len() {
+        let p = providers.providers.get_view(i) ?? break
+        let status = swarm.key_status(p) catch {
+            _ => return fail_line("falha ao inspecionar a chave do provider '${p.name}'"),
+        }
+        let block = "provider ${p.name}\n  base_url:  ${p.base_url}\n  transport: ${swarm.transport_str(p.transport)}\n  key:       ${swarm.describe_key_status(status)}"
+        if !p.models.is_empty() {
+            block.push("\n  models:")
+            let m = 0u64
+            while m < p.models.len() {
+                let model = p.models.get_view(m) ?? break
+                block.push("\n    - ${model.id}")
+                if !model.tags.is_empty() {
+                    block.push(" [${std.text.join(model.tags, ", ")}]")
+                }
+                if model.notes is std.Option.Some { value: notes } {
+                    block.push(" — $notes")
+                }
+                m += 1
+            }
+        }
+        block.push("\n")
+        let code = out_line(block)
+        if code != 0u8 { return code }
+        i += 1
+    }
+    0u8
+}
+
+/// `swarm providers check`: GET <base_url>/models por provider, com o transporte configurado.
+/// Nunca imprime valores de chave.
+fn providers_check_main() -> u8
+  needs { std.sys.Host, http.Client }
+{
+    let providers = match load_providers_or_fail() {
+        std.Option.Some { value } => value,
+        std.Option.None => return 1u8,
+    }
+    let port = swarm.proxy_port()
+    let all_ok = true
+    let i = 0u64
+    while i < providers.providers.len() {
+        let p = providers.providers.get_view(i) ?? break
+        let key = swarm.load_provider_key(p)
+        let result = swarm.check_provider(p, key, port)
+        let status_txt = if result.ok { "OK  " } else { "FAIL" }
+        let line = "${result.name}  $status_txt  ${result.transport_used}  ${result.latency_ms} ms"
+        if result.model_count is std.Option.Some { value: n } {
+            line.push("  $n modelos")
+        }
+        if !result.detail.is_empty() {
+            line.push("  (${result.detail})")
+        }
+        let code = out_line("$line\n")
+        if code != 0u8 { return code }
+        if !result.ok {
+            all_ok = false
+        }
+        i += 1
+    }
+    if all_ok { 0u8 } else { 1u8 }
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
@@ -278,6 +476,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
         swarm.CliRequest.ProxyStatus => provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 16 }) } {
             proxy_status_main()
+        }
+        swarm.CliRequest.ProvidersList => providers_list_main(),
+        swarm.CliRequest.ProvidersCheck => provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 16 }) } {
+            providers_check_main()
         }
     }
 }

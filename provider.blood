@@ -1,5 +1,6 @@
 /// Provider plugável de conclusões (conceito adaptado do t3code: interface Provider
-/// com implementações Adaption (HTTP OpenAI-compatível) e Fake (testes offline)).
+/// com implementações HTTP OpenAI-compatível) e roteamento multi-provider por transporte
+/// (direct TLS 1.3, proxy local TLS 1.2 ou auto com fallback em erro de TLS).
 namespace swarm
 
 /// Uso de tokens de uma chamada.
@@ -10,12 +11,14 @@ pub struct Usage {
     pub total_tokens: u64 = 0,
 }
 
-/// Requisição de conclusão (contrato entre a engine e o provider).
+/// Requisição de conclusão (contrato entre a engine e o provider). `provider_name` opcional
+/// seleciona o provider no registry; ausente, usa o provider padrão da configuração.
 @derive(std.Json)
 pub struct CompletionRequest {
     pub model: str,
     pub prompt: str,
     pub max_tokens: u64,
+    pub provider_name: std.Option<str> = .None,
 }
 
 /// Resultado de uma conclusão. `content` já aplicou o fallback: se o modelo de
@@ -65,20 +68,7 @@ pub shareable service Provider {
     fn complete(req: CompletionRequest) -> CompletionResult fails { ProviderError };
 }
 
-// ---- wire format OpenAI-compatível ----
-
-@derive(std.Json)
-priv struct OutMessage {
-    role: str,
-    content: str,
-}
-
-@derive(std.Json)
-priv struct OutChatRequest {
-    model: str,
-    messages: std.Vec<OutMessage>,
-    max_tokens: u64,
-}
+// ---- wire format OpenAI-compatível (resposta) ----
 
 @derive(std.Json)
 priv struct InMessage {
@@ -115,34 +105,184 @@ pub fn completion_timeout() -> http.ClientTimeout {
     http.ClientTimeout { connect_ms: t.connect_ms, headers_ms: COMPLETION_HEADERS_MS, total_ms: t.total_ms, idle_ms: t.idle_ms }
 }
 
-/// Implementação HTTP contra `{base_url}/chat/completions` (API da Adaption Labs).
-pub layer Provider.Adaption(base_url: str, api_key: str): Provider needs { http.Client } {
+/// Monta o body de `POST /chat/completions` como `std.json.Value`: respeita
+/// `send_max_tokens` (quando false o campo nem aparece) e o nome configurável do campo
+/// de max tokens (`max_tokens` vs `max_completion_tokens`).
+pub fn build_chat_body(model: str, prompt: str, max_tokens: u64, max_tokens_field: str, send_max_tokens: bool) -> std.json.Value {
+    let messages = std.buf.new<std.json.Value>()
+    let msg = std.json.object()
+    msg.push("role", swarm.json_str("user"))
+    msg.push("content", swarm.json_str(prompt))
+    std.buf.push(mut messages, msg.finish())
+    let body = std.json.object()
+    body.push("model", swarm.json_str(model))
+    body.push("messages", std.json.Value.List { items: messages })
+    if send_max_tokens {
+        body.push(max_tokens_field, swarm.json_u64(max_tokens))
+    }
+    body.finish()
+}
+
+/// Extrai a origem (`scheme://host[:port]`) de uma base URL.
+pub fn upstream_origin(base_url: str) -> str {
+    let scheme_end = base_url.find("://") catch {
+        std.NotFound => return base_url.clone(),
+    }
+    let rest = base_url[scheme_end + 3u64..base_url.len()]
+    let auth_end = rest.find("/") catch {
+        std.NotFound => return base_url.clone(),
+    }
+    base_url[0u64..scheme_end + 3u64 + auth_end].clone()
+}
+
+/// Extrai o path de uma base URL ("" quando não há path após a autoridade).
+pub fn base_path(base_url: str) -> str {
+    let scheme_end = base_url.find("://") catch {
+        std.NotFound => return "",
+    }
+    let rest = base_url[scheme_end + 3u64..base_url.len()]
+    let auth_end = rest.find("/") catch {
+        std.NotFound => return "",
+    }
+    rest[auth_end..rest.len()].clone()
+}
+
+/// Um alvo de chamada HTTP já resolvido (URL final, autenticação, headers e política de
+/// max tokens). Montado por `direct_target`/`proxy_target` a partir do provider.
+pub struct CallTarget {
+    pub url: str,
+    pub api_key: std.Option<str>,
+    pub headers: std.Vec<(str, str)>,
+    pub max_tokens_field: str,
+    pub send_max_tokens: bool,
+}
+
+/// Alvo direct: POST direto em `{base_url}/chat/completions`.
+pub fn direct_target(p: view ProviderConfig, api_key: std.Option<str>) -> CallTarget {
+    CallTarget {
+        url: "${p.base_url}/chat/completions",
+        api_key: api_key.clone(),
+        headers: p.headers.clone(),
+        max_tokens_field: p.max_tokens_field.clone(),
+        send_max_tokens: p.send_max_tokens,
+    }
+}
+
+/// Alvo via proxy local TLS 1.2: POST em `http://127.0.0.1:{port}{path}/chat/completions`
+/// com o header `X-Swarm-Upstream: <origem do provider>`.
+pub fn proxy_target(p: view ProviderConfig, api_key: std.Option<str>, port: u64) -> CallTarget {
+    let headers = p.headers.clone()
+    headers.push(("X-Swarm-Upstream", swarm.upstream_origin(p.base_url)))
+    let path = swarm.base_path(p.base_url)
+    CallTarget {
+        url: "http://127.0.0.1:$port${path}/chat/completions",
+        api_key: api_key.clone(),
+        headers: headers,
+        max_tokens_field: p.max_tokens_field.clone(),
+        send_max_tokens: p.send_max_tokens,
+    }
+}
+
+/// Classifica um detalhe de erro como TLS/transporteTLS (case-insensitive): usa os
+/// marcadores do erro típico de handshake entre o TLS 1.3 do Blood e um servidor TLS 1.2.
+pub fn is_tlsish(detail: str) -> bool {
+    let d = std.text.ascii_lower_str(detail)
+    d.contains("tls") || d.contains("alert") || d.contains("handshake") || d.contains("protocol") || d.contains("version") || d.contains("serverhello")
+}
+
+/// Mapeia um erro do `http.Client` para `ProviderError`, mantendo no `detail` os
+/// marcadores que permitem ao `auto` classificar fallback de TLS.
+pub fn map_http_error(e: http.ClientError) -> ProviderError {
+    match e {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Cancelled => ProviderError.Cancelled { detail: "requisição cancelada" },
+            http.RequestError.Timeout { .. } => ProviderError.Transport { detail: "timeout de transporte" },
+            http.RequestError.Tls { kind: tls_kind, detail } => {
+                let kstr = match tls_kind {
+                    http.TlsErrorKind.Disabled => "disabled",
+                    http.TlsErrorKind.Handshake => "handshake",
+                    http.TlsErrorKind.BadCert => "bad_cert",
+                    http.TlsErrorKind.UnknownCa => "unknown_ca",
+                    http.TlsErrorKind.HostnameMismatch => "hostname_mismatch",
+                    http.TlsErrorKind.Expired => "expired",
+                    http.TlsErrorKind.Protocol => "protocol",
+                    http.TlsErrorKind.Closed => "closed",
+                }
+                ProviderError.Transport { detail: "tls $kstr: $detail" }
+            },
+            http.RequestError.Connect { detail } => ProviderError.Transport { detail: "connect: $detail" },
+            http.RequestError.Dns { host, detail } => ProviderError.Transport { detail: "dns $host: $detail" },
+            other => ProviderError.Transport { detail: "falha de transporte" },
+        },
+        http.ClientError.Response { status, .. } => if status == 429 {
+            ProviderError.RateLimited { detail: "http 429" }
+        } else if status >= 500 {
+            ProviderError.Server { status: status.to_u64(), detail: "erro de servidor" }
+        } else {
+            ProviderError.Http { status: status.to_u64(), detail: "erro http" }
+        },
+    }
+}
+
+/// `true` quando o erro de transporte indica incompatibilidade de TLS (merece fallback
+/// para o proxy TLS 1.2 no modo `auto`).
+pub fn is_tls_transport_error(e: http.ClientError) -> bool {
+    match e {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Tls { .. } => true,
+            http.RequestError.Connect { detail } => swarm.is_tlsish(detail),
+            http.RequestError.Transport { detail } => swarm.is_tlsish(detail),
+            http.RequestError.Dns { detail, .. } => swarm.is_tlsish(detail),
+            other => false,
+        },
+        http.ClientError.Response { .. } => false,
+    }
+}
+
+/// Garante o proxy local no ar, mapeando falhas de io/controle para `ProviderError.Transport`.
+pub fn ensure_proxy() -> ()
+  needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
+  fails { ProviderError }
+{
+    let paths = swarm.default_paths()
+    swarm.ensure_running(paths) catch {
+        std.sys.IoError { .. } => fail ProviderError.Transport { detail: "falha de io ao acionar o proxy local" },
+        e => fail ProviderError.Transport { detail: "proxy local indisponível: ${swarm.ProxyError.detail_str(e)}" },
+    }
+}
+
+priv fn complete_http(move target: CallTarget, req: CompletionRequest) -> CompletionResult
+  needs { http.Client }
+  fails { ProviderError }
+{
+    provide { swarm.Provider.Http(move target) } {
+        swarm.Provider.complete(req)?
+    }
+}
+
+/// Implementação HTTP genérica: POST no `CallTarget` com body montado via `std.json.Value`
+/// (respeita `send_max_tokens`/`max_tokens_field`) e headers extras do provider.
+pub layer Provider.Http(move target: CallTarget): Provider needs { http.Client } {
     fn complete(req: CompletionRequest) -> CompletionResult fails { ProviderError } {
-        let out = OutChatRequest {
-            model: req.model.clone(),
-            messages: [OutMessage { role: "user", content: req.prompt.clone() }],
-            max_tokens: req.max_tokens,
-        }
-        let request = http.ClientRequest.post("$base_url/chat/completions")
-        let request = request.with_bearer(api_key) catch {
-            _ => fail swarm.ProviderError.Transport { detail: "header de autorização inválido" },
-        }
-        let request = request
-            .with_json(out)
+        let body = build_chat_body(req.model.clone(), req.prompt.clone(), req.max_tokens, target.max_tokens_field.clone(), target.send_max_tokens)
+        let request = http.ClientRequest.post(target.url.clone())
+            .with_json(body)
             .with_timeout(completion_timeout())
+        if target.api_key is std.Option.Some { value } {
+            request = request.with_bearer(value) catch {
+                _ => fail swarm.ProviderError.Transport { detail: "header de autorização inválido" },
+            }
+        }
+        let i = 0u64
+        while i < target.headers.len() {
+            let h = target.headers.get_view(i) ?? break
+            request = request.with_header(h.0.clone(), h.1.clone()) catch {
+                _ => fail swarm.ProviderError.Transport { detail: "header inválido: ${h.0}" },
+            }
+            i += 1
+        }
         let resp = http.Client.execute(request) catch {
-            http.ClientError.Request { kind, .. } => match kind {
-                http.RequestError.Cancelled => fail ProviderError.Cancelled { detail: "requisição cancelada" },
-                http.RequestError.Timeout => fail ProviderError.Transport { detail: "timeout de transporte" },
-                other => fail ProviderError.Transport { detail: "falha de transporte" },
-            },
-            http.ClientError.Response { status, .. } => if status == 429 {
-                fail ProviderError.RateLimited { detail: "http 429" }
-            } else if status >= 500 {
-                fail ProviderError.Server { status: status.to_u64(), detail: "erro de servidor" }
-            } else {
-                fail ProviderError.Http { status: status.to_u64(), detail: "erro http" }
-            },
+            e => fail map_http_error(e),
         }
         let status = resp.status
         if status < 200 || status >= 300 {
@@ -184,6 +324,346 @@ pub layer Provider.Adaption(base_url: str, api_key: str): Provider needs { http.
     }
 }
 
+/// Implementação HTTP contra `{base_url}/chat/completions` (compat: sem headers extras,
+/// `max_tokens` clássico). Os novos caminhos usam `Provider.Registry`/`Provider.Http`.
+pub layer Provider.Adaption(base_url: str, api_key: str): Provider needs { http.Client } {
+    fn complete(req: CompletionRequest) -> CompletionResult fails { ProviderError } {
+        let target = CallTarget {
+            url: "$base_url/chat/completions",
+            api_key: std.Option.Some { value: api_key.clone() },
+            headers: std.Vec.new<(str, str)>(),
+            max_tokens_field: "max_tokens",
+            send_max_tokens: true,
+        }
+        complete_http(target, req)?
+    }
+}
+
+/// Como uma rota resolve o transporte na hora da chamada.
+@derive(Copy)
+pub enum RouteMode {
+    /// Só direct (transporte direct, ou auto com base http://).
+    DirectOnly,
+    /// Só via proxy local (transporte tls12-proxy; o proxy já está garantido pelo caller).
+    ProxyOnly,
+    /// Tenta direct; em erro de TLS cai para o proxy local.
+    Auto,
+}
+
+/// Uma rota pré-resolvida: alvos direct e via proxy montados na construção, sem ler
+/// env/arquivos durante as chamadas (o service `Provider` é shareable e roda em workers).
+pub struct RouteEntry {
+    pub name: str,
+    pub mode: RouteMode,
+    pub direct: CallTarget,
+    pub proxy: CallTarget,
+    pub key_required: bool,
+}
+
+/// Monta as rotas de uma configuração: resolve chaves (env/arquivo) e os alvos de chamada
+/// uma única vez. Providers que exigem chave mas não a têm entram com `api_key: None` e
+/// `key_required: true` (a chamada falha com mensagem clara).
+pub fn build_routes(cfg: view ProvidersConfig) -> std.Vec<RouteEntry>
+  needs { std.sys.Env, std.sys.Fs }
+{
+    let routes = std.Vec.new<RouteEntry>()
+    let i = 0u64
+    while i < cfg.providers.len() {
+        let p = cfg.providers.get_view(i) ?? break
+        let key = swarm.load_provider_key(p)
+        let key_required = p.api_key_env is std.Option.Some || p.api_key_file is std.Option.Some
+        let mode = match p.transport {
+            .Direct => RouteMode.DirectOnly,
+            .Tls12Proxy => RouteMode.ProxyOnly,
+            .Auto => if p.base_url.starts_with("http://") { RouteMode.DirectOnly } else { RouteMode.Auto },
+        }
+        routes.push(RouteEntry {
+            name: p.name.clone(),
+            mode: mode,
+            direct: swarm.direct_target(p, key),
+            proxy: swarm.proxy_target(p, key, swarm.proxy_port()),
+            key_required: key_required,
+        })
+        i += 1
+    }
+    routes
+}
+
+pub fn find_route(routes: view std.Vec<RouteEntry>, name: str) -> std.Option<RouteEntry> {
+    let i = 0u64
+    while i < routes.len() {
+        match routes.get_view(i) {
+            std.Option.Some { value } => if value.name == name {
+                return std.Option.Some { value: value.to_owned() }
+            },
+            std.Option.None => break,
+        }
+        i += 1
+    }
+    std.Option.None
+}
+
+/// `true` quando a rota pode acabar precisando do proxy local (para o caller garanti-lo
+/// antes de rodar workers): tls12-proxy sempre; auto com base https.
+pub fn route_needs_proxy(route: view RouteEntry) -> bool {
+    route.mode is RouteMode.ProxyOnly || route.mode is RouteMode.Auto
+}
+
+/// Registry multi-provider: resolve a rota por `provider_name` (ou a padrão) e executa o
+/// transporte configurado. Como as rotas são pré-resolvidas, o `complete` só precisa de
+/// `http.Client` (pode rodar em workers paralelos).
+pub layer Provider.Registry(move routes: std.Vec<RouteEntry>, move default_route: str): Provider
+  needs { http.Client }
+{
+    fn complete(req: CompletionRequest) -> CompletionResult fails { ProviderError } {
+        let name = match req.provider_name {
+            std.Option.Some { value } => value.clone(),
+            std.Option.None => default_route.clone(),
+        }
+        let route = find_route(routes, name)
+        let route = match route {
+            std.Option.Some { value } => value,
+            std.Option.None => fail ProviderError.Transport { detail: "provider '$name' não configurado" },
+        }
+        // copia os campos para owned: views do estado capturado não atravessam chamadas
+        let mode = route.mode
+        let key_required = route.key_required
+        let direct = route.direct.clone()
+        let proxy = route.proxy.clone()
+        if key_required && direct.api_key is std.Option.None {
+            fail ProviderError.Transport { detail: "chave de API não encontrada para o provider '$name'" }
+        }
+        match mode {
+            .DirectOnly => complete_http(direct, req)?,
+            .ProxyOnly => complete_http(proxy, req)?,
+            .Auto => {
+                let first: std.Result<CompletionResult, ProviderError> = try {
+                    std.Result.Ok(complete_http(direct.clone(), req)?)
+                } catch {
+                    e => std.Result.Err(e),
+                }
+                match first {
+                    .Ok(value) => value,
+                    .Err(error) => {
+                        let tlsish = match error {
+                            swarm.ProviderError.Transport { detail } => swarm.is_tlsish(detail),
+                            _ => false,
+                        }
+                        if tlsish {
+                            complete_http(proxy, req)?
+                        } else {
+                            fail error
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+// ---- verificação de providers (swarm providers check) ----
+
+/// Resultado do `GET <base_url>/models` de um provider.
+pub struct ProviderCheck {
+    pub name: str,
+    pub ok: bool,
+    pub detail: str,
+    /// "direct", "tls12-proxy", "auto->direct" ou "auto->tls12-proxy".
+    pub transport_used: str,
+    pub latency_ms: u64,
+    pub model_count: std.Option<u64>,
+}
+
+priv fn direct_models_url(p: view ProviderConfig) -> str {
+    "${p.base_url}/models"
+}
+
+priv fn proxied_models_url(p: view ProviderConfig, port: u64) -> str {
+    let path = swarm.base_path(p.base_url)
+    "http://127.0.0.1:$port${path}/models"
+}
+
+priv fn build_models_request(url: str, p: view ProviderConfig, key: std.Option<str>) -> http.ClientRequest fails { ProviderError } {
+    let request = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 15_000, total_ms: 15_000, idle_ms: 15_000 })
+    if key is std.Option.Some { value } {
+        request = request.with_bearer(value) catch {
+            _ => fail ProviderError.Transport { detail: "header de autorização inválido" },
+        }
+    }
+    let i = 0u64
+    while i < p.headers.len() {
+        let h = p.headers.get_view(i) ?? break
+        request = request.with_header(h.0.clone(), h.1.clone()) catch {
+            _ => fail ProviderError.Transport { detail: "header inválido: ${h.0}" },
+        }
+        i += 1
+    }
+    request
+}
+
+priv fn failed_check(p: view ProviderConfig, move detail: str, timer: std.time.Timer) -> ProviderCheck
+  needs { std.sys.Clock }
+{
+    ProviderCheck {
+        name: p.name.clone(),
+        ok: false,
+        detail: detail,
+        transport_used: "",
+        latency_ms: timer.elapsed_ms(),
+        model_count: std.Option.None,
+    }
+}
+
+/// `Ok` quando houve resposta HTTP (mesmo com status de erro); `Err` só para falha de
+/// transporte (para o `auto` decidir o fallback por TLS).
+priv fn attempt_models(p: view ProviderConfig, key: std.Option<str>, url: str, timer: std.time.Timer) -> std.Result<ProviderCheck, http.ClientError>
+  needs { http.Client, std.sys.Clock }
+{
+    let request: std.Result<http.ClientRequest, swarm.ProviderError> = try {
+        std.Result.Ok(build_models_request(url, p, key)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let request = match request {
+        .Ok(value) => value,
+        .Err(error) => return std.Result.Ok(failed_check(p, swarm.ProviderError.detail(error), timer)),
+    }
+    let resp: std.Result<http.ClientResponse, http.ClientError> = try {
+        std.Result.Ok(http.Client.execute(request)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let resp = match resp {
+        .Ok(value) => value,
+        .Err(error) => return std.Result.Err(error),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return std.Result.Ok(failed_check(p, "http ${resp.status}", timer))
+    }
+    let body = resp.text() catch {
+        _ => return std.Result.Ok(failed_check(p, "corpo de resposta ilegível", timer)),
+    }
+    let parsed: std.Option<std.json.Value> = try {
+        std.Option.Some(std.json.decode<std.json.Value>(body)?)
+    } catch {
+        _ => std.Option.None,
+    }
+    let count: std.Option<u64> = match parsed {
+        std.Option.Some { value } => match value.get_view("data") {
+            std.Option.Some { value } => if value.is_array() { std.Option.Some { value: value.len() } } else { std.Option.None },
+            std.Option.None => std.Option.None,
+        },
+        std.Option.None => std.Option.None,
+    }
+    std.Result.Ok(ProviderCheck {
+        name: p.name.clone(),
+        ok: true,
+        detail: "",
+        transport_used: "",
+        latency_ms: timer.elapsed_ms(),
+        model_count: count,
+    })
+}
+
+priv fn finish_check(p: view ProviderConfig, key: std.Option<str>, url: str, move label: str, timer: std.time.Timer) -> ProviderCheck
+  needs { http.Client, std.sys.Clock }
+{
+    match attempt_models(p, key, url, timer) {
+        .Ok(value) => ProviderCheck {
+            name: value.name,
+            ok: value.ok,
+            detail: value.detail,
+            transport_used: label,
+            latency_ms: value.latency_ms,
+            model_count: value.model_count,
+        },
+        .Err(error) => ProviderCheck {
+            name: p.name.clone(),
+            ok: false,
+            detail: swarm.ProviderError.detail(map_http_error(error)),
+            transport_used: label,
+            latency_ms: timer.elapsed_ms(),
+            model_count: std.Option.None,
+        },
+    }
+}
+
+/// Faz `GET <base_url>/models` no provider, respeitando o transporte (com fallback de
+/// TLS no `auto`), e resume o resultado para o `swarm providers check`.
+pub fn check_provider(p: view ProviderConfig, key: std.Option<str>, port: u64) -> ProviderCheck
+  needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env }
+{
+    let timer = std.time.Timer.start()
+    let name = p.name.clone()
+    match p.transport {
+        .Direct => finish_check(p, key, swarm.direct_models_url(p), "direct", timer),
+        .Tls12Proxy => {
+            let ensured: std.Result<(), swarm.ProviderError> = try {
+                std.Result.Ok(swarm.ensure_proxy()?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            match ensured {
+                std.Result.Ok { value: _ } => finish_check(p, key, swarm.proxied_models_url(p, port), "tls12-proxy", timer),
+                std.Result.Err { error } => ProviderCheck {
+                    name: name,
+                    ok: false,
+                    detail: swarm.ProviderError.detail(error),
+                    transport_used: "tls12-proxy",
+                    latency_ms: timer.elapsed_ms(),
+                    model_count: std.Option.None,
+                },
+            }
+        },
+        .Auto => {
+            if p.base_url.starts_with("http://") {
+                finish_check(p, key, swarm.direct_models_url(p), "direct", timer)
+            } else {
+                match attempt_models(p, key, swarm.direct_models_url(p), timer) {
+                    std.Result.Ok { value } => ProviderCheck {
+                        name: value.name,
+                        ok: value.ok,
+                        detail: value.detail,
+                        transport_used: "auto->direct",
+                        latency_ms: value.latency_ms,
+                        model_count: value.model_count,
+                    },
+                    std.Result.Err { error } => {
+                        if swarm.is_tls_transport_error(error) {
+                            let ensured: std.Result<(), swarm.ProviderError> = try {
+                                std.Result.Ok(swarm.ensure_proxy()?)
+                            } catch {
+                                e => std.Result.Err(e),
+                            }
+                            match ensured {
+                                std.Result.Ok { value: _ } => finish_check(p, key, swarm.proxied_models_url(p, port), "auto->tls12-proxy", timer),
+                                std.Result.Err { error: e2 } => ProviderCheck {
+                                    name: name,
+                                    ok: false,
+                                    detail: swarm.ProviderError.detail(e2),
+                                    transport_used: "auto->tls12-proxy",
+                                    latency_ms: timer.elapsed_ms(),
+                                    model_count: std.Option.None,
+                                },
+                            }
+                        } else {
+                            ProviderCheck {
+                                name: name,
+                                ok: false,
+                                detail: swarm.ProviderError.detail(map_http_error(error)),
+                                transport_used: "auto->direct",
+                                latency_ms: timer.elapsed_ms(),
+                                model_count: std.Option.None,
+                            }
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
 // ---- Fake provider para testes offline ----
 
 /// Uma resposta scriptada do FakeProvider.
@@ -206,6 +686,7 @@ pub struct RecordedCall {
     pub model: str,
     pub prompt: str,
     pub max_tokens: u64,
+    pub provider_name: std.Option<str> = .None,
 }
 
 priv struct FakeState {
@@ -271,10 +752,10 @@ pub layer Provider.Fake(move script: std.Vec<FakeScript>, move calls: std.sync.S
                         std.Option.Some { value } => std.Option.Some { value: clone_turn(value.turn) },
                         std.Option.None => std.Option.None,
                     }
-                }
+                },
                 std.Option.None => std.Option.None,
             }
-            std.sync.Shared.with_mutex(calls, { mut c => c.push(RecordedCall { model: req.model.clone(), prompt: req.prompt.clone(), max_tokens: req.max_tokens }) })
+            std.sync.Shared.with_mutex(calls, { mut c => c.push(RecordedCall { model: req.model.clone(), prompt: req.prompt.clone(), max_tokens: req.max_tokens, provider_name: req.provider_name.clone() }) })
             turn
         })
         match picked {
@@ -296,5 +777,75 @@ pub layer Provider.Fake(move script: std.Vec<FakeScript>, move calls: std.sync.S
                 model: req.model.clone(),
             },
         }
+    }
+}
+
+// ---- DemoFake: provider offline determinístico do modo `--provider fake` / SWARM_FAKE=1 ----
+
+/// Extrai o texto entre `start_marker` e `end_marker` (ou até o fim, quando vazio).
+priv fn demo_between(prompt: str, start_marker: str, end_marker: str) -> str {
+    let from = prompt.find(start_marker) catch {
+        std.NotFound => return "",
+    }
+    let rest = prompt[from + start_marker.len()..prompt.len()]
+    if end_marker.is_empty() {
+        return rest.clone()
+    }
+    let to = rest.find(end_marker) catch {
+        std.NotFound => rest.len(),
+    }
+    rest[0u64..to].clone()
+}
+
+/// Plano JSON válido para a engine: 1 worker para tarefas curtas/simples, 2 workers para
+/// tarefas maiores (com síntese dedicada).
+priv fn demo_plan_response(prompt: str) -> str {
+    let task = swarm.demo_between(prompt, "Tarefa do usuário:\n", "")
+    if task.trim().len() < 120u64 {
+        "{\"workers\":[{\"role\":\"analista\",\"subtask\":\"Resolva a tarefa do usuário de forma direta e completa.\",\"provider\":\"fake\",\"model\":\"fake-fast\"}],\"synth_provider\":null,\"synth_model\":null}"
+    } else {
+        "{\"workers\":[{\"role\":\"pesquisador\",\"subtask\":\"Levante os pontos principais e as restrições da tarefa.\",\"provider\":\"fake\",\"model\":\"fake-fast\"},{\"role\":\"redator\",\"subtask\":\"Consolide os pontos levantados numa resposta completa e coerente.\",\"provider\":\"fake\",\"model\":\"fake-reasoning\"}],\"synth_provider\":\"fake\",\"synth_model\":\"fake-reasoning\"}"
+    }
+}
+
+/// Análise simulada coerente com o papel e a missão do worker.
+priv fn demo_worker_response(prompt: str) -> str {
+    let role = swarm.demo_between(prompt, "especializado em: ", "\n")
+    let subtask = swarm.demo_between(prompt, "Sua missão específica:\n", "\n\nEntregue")
+    let role_disp = if role.trim().is_empty() { "worker" } else { role }
+    "## Análise simulada\n\n**Papel:** $role_disp\n**Missão:** $subtask\n\nConclusão simulada: o worker '$role_disp' processou a missão e cobre os pontos principais solicitados."
+}
+
+/// Resposta final estruturada da síntese.
+priv fn demo_synth_response(prompt: str) -> str {
+    let task = swarm.demo_between(prompt, "Tarefa do usuário:\n", "\n\nSaídas dos workers:")
+    "# Resposta final (modo offline fake)\n\n**Tarefa:** $task\n\n## Síntese consolidada\n\nConsolidação simulada das análises dos workers (gerada sem chamadas de rede):\n\n1. Os pontos principais levantados pelos workers foram agrupados.\n2. A conclusão abaixo corresponde à tarefa do usuário.\n\n**Conclusão:** resposta final estruturada do modo fake."
+}
+
+/// Revisão simulada: mantém o rascunho com uma nota de revisão.
+priv fn demo_review_response(prompt: str) -> str {
+    let draft = swarm.demo_between(prompt, "Rascunho:\n", "\n\nResponda apenas")
+    "$draft\n\n---\n\n_Revisão simulada (modo fake): o rascunho foi mantido._"
+}
+
+/// Provider offline determinístico para `--provider fake` / `SWARM_FAKE=1`: não exige
+/// chave, rede nem proxy. O planejador recebe um plano JSON válido (1 worker para tarefas
+/// curtas/simples, 2 para tarefas maiores), os workers recebem análises simuladas
+/// coerentes e o sintetizador uma resposta final estruturada.
+pub layer Provider.DemoFake(): Provider {
+    fn complete(req: CompletionRequest) -> CompletionResult fails { ProviderError } {
+        let prompt = req.prompt
+        let content = if prompt.contains("Você é o planejador") {
+            swarm.demo_plan_response(prompt)
+        } else if prompt.contains("Você é o sintetizador") {
+            swarm.demo_synth_response(prompt)
+        } else if prompt.contains("Você é o revisor crítico") {
+            swarm.demo_review_response(prompt)
+        } else if prompt.contains("Você é um worker") {
+            swarm.demo_worker_response(prompt)
+        } else {
+            "resposta padrão do fake"
+        }
+        CompletionResult { content: content, reasoning: "", usage: swarm.fake_usage(prompt, content), model: req.model.clone() }
     }
 }

@@ -1,9 +1,8 @@
 /// Controle do proxy local (start/stop/status/auto-start) via pidfile e /__health.
+/// A porta vem de SWARM_PROXY_PORT (parse seguro; default 8787) — nunca hardcoded.
 namespace swarm
 
-pub const DEFAULT_BASE_URL: str = "http://127.0.0.1:8787/api/v1"
-pub const PROXY_PORT: u64 = 8787
-pub const HEALTH_URL: str = "http://127.0.0.1:8787/__health"
+pub const DEFAULT_PROXY_PORT: u64 = 8787
 pub const SIGTERM: i32 = 15
 
 pub struct ProxyPaths {
@@ -33,6 +32,30 @@ extern service swarm.Posix {
     fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
 }
 
+/// Porta do proxy local: SWARM_PROXY_PORT quando é um número válido (1..65535);
+/// qualquer outro valor (ausente, vazio, não-numérico, fora da faixa) cai no default.
+pub fn proxy_port() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("SWARM_PROXY_PORT") is std.Option.Some { value } {
+        let trimmed = value.trim()
+        if !trimmed.is_empty() {
+            let parsed: std.Option<u64> = try {
+                std.Option.Some(std.num.parse_u64(trimmed)?)
+            } catch {
+                _ => std.Option.None,
+            }
+            match parsed {
+                std.Option.Some { value: p } => if p > 0u64 && p <= 65535u64 { return p },
+                std.Option.None => (),
+            }
+        }
+    }
+    DEFAULT_PROXY_PORT
+}
+
+pub fn health_url() -> str needs { std.sys.Env } {
+    "http://127.0.0.1:${proxy_port()}/__health"
+}
+
 pub fn swarm_dir() -> str needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "."
     "$home/.local/share/swarm"
@@ -47,14 +70,14 @@ pub fn default_paths() -> ProxyPaths needs { std.sys.Env } {
     }
 }
 
-/// `true` quando a base URL é o proxy local padrão (auto-start se aplicável).
-pub fn is_local_proxy(base_url: str) -> bool {
-    base_url.starts_with("http://127.0.0.1:$PROXY_PORT")
+/// `true` quando a base URL é o proxy local (auto-start se aplicável).
+pub fn is_local_proxy(base_url: str) -> bool needs { std.sys.Env } {
+    base_url.starts_with("http://127.0.0.1:${proxy_port()}")
 }
 
 /// Health check do proxy local; qualquer falha (rede, status, parse) significa "não saudável".
-pub fn health() -> bool needs { http.Client } {
-    let req = http.ClientRequest.get(HEALTH_URL)
+pub fn health() -> bool needs { http.Client, std.sys.Env } {
+    let req = http.ClientRequest.get(health_url())
         .with_timeout(http.ClientTimeout { total_ms: 2_000 })
     let resp = http.Client.execute(req) catch {
         http.ClientError.Request { .. } => return false,
@@ -122,7 +145,7 @@ pub fn stop(paths: ProxyPaths) -> u32 needs { swarm.Posix, std.sys.Fs } fails { 
 }
 
 /// Garante que o proxy local está de pé; se não estiver, inicia e aguarda o /__health.
-pub fn ensure_running(paths: ProxyPaths) -> () needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ProxyError } {
+pub fn ensure_running(paths: ProxyPaths) -> () needs { http.Client, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ProxyError } {
     if health() {
         return
     }
@@ -145,7 +168,7 @@ pub enum ProxyStatus {
     Stopped,
 }
 
-pub fn status(paths: ProxyPaths) -> ProxyStatus needs { http.Client, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+pub fn status(paths: ProxyPaths) -> ProxyStatus needs { http.Client, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let pid = if std.sys.Fs.exists(paths.pidfile)? {
         let text = std.sys.Fs.read_text(paths.pidfile)?
         parse_pid(text)

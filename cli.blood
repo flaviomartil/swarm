@@ -1,5 +1,5 @@
 /// Parsing de CLI (função pura, testável): `swarm "tarefa"`, `swarm -f arquivo.md|-`,
-/// `swarm proxy start|stop|status` e as opções.
+/// `swarm proxy start|stop|status`, `swarm providers list|check` e as opções.
 namespace swarm
 
 pub enum CliRequest {
@@ -7,6 +7,8 @@ pub enum CliRequest {
     ProxyStart,
     ProxyStop,
     ProxyStatus,
+    ProvidersList,
+    ProvidersCheck,
     Help,
 }
 
@@ -18,6 +20,7 @@ pub enum CliError {
     UnknownFlag { flag: str },
     InvalidNumber { flag: str, value: str },
     UnknownProxyAction { action: str },
+    UnknownProvidersAction { action: str },
 }
 
 pub fn CliError.detail_str(e: CliError) -> str {
@@ -29,6 +32,7 @@ pub fn CliError.detail_str(e: CliError) -> str {
         CliError.UnknownFlag { flag } => "opção desconhecida: '$flag'",
         CliError.InvalidNumber { flag, value } => "valor inválido para '$flag': '$value'",
         CliError.UnknownProxyAction { action } => "ação de proxy desconhecida: '$action' (use start|stop|status)",
+        CliError.UnknownProvidersAction { action } => "ação de providers desconhecida: '$action' (use list|check)",
     }
 }
 
@@ -39,36 +43,107 @@ pub struct CliOptions {
     pub planner_model: std.Option<str> = .None,
     pub worker_model: std.Option<str> = .None,
     pub synth_model: std.Option<str> = .None,
+    /// `--provider NOME`: provider padrão da execução; "fake" ativa o modo offline.
+    pub provider: std.Option<str> = .None,
     pub worker_timeout_s: u64 = 180,
     pub context_paths: std.Vec<str> = std.Vec.new(),
 }
 
+/// Modelos efetivos depois de aplicar as env vars de override: a flag de CLI tem
+/// precedência sobre a env var. `worker_models` segue bruta (separada por vírgula) e é
+/// resolvida no catálogo no momento da execução.
+pub struct ModelSelection {
+    pub planner_model: str,
+    pub worker_models: std.Option<str>,
+    pub synth_model: std.Option<str>,
+}
+
+/// Resolve `--planner-model`/`SWARM_PLANNER_MODEL`, `--worker-model`/`SWARM_WORKER_MODELS`
+/// e `--synth-model`/`SWARM_SYNTH_MODEL` com a precedência flag > env > padrão.
+pub fn resolve_model_selection(move opts: CliOptions) -> swarm.ModelSelection needs { std.sys.Env } {
+    let worker_models = match opts.worker_model {
+        std.Option.Some { value: v } => std.Option.Some { value: v },
+        std.Option.None => std.sys.Env.var_non_empty("SWARM_WORKER_MODELS"),
+    }
+    let synth_model = match opts.synth_model {
+        std.Option.Some { value: v } => std.Option.Some { value: v },
+        std.Option.None => std.sys.Env.var_non_empty("SWARM_SYNTH_MODEL"),
+    }
+    swarm.ModelSelection {
+        planner_model: opts.planner_model ?? std.sys.Env.var_non_empty("SWARM_PLANNER_MODEL") ?? swarm.DEFAULT_PLANNER_MODEL,
+        worker_models: worker_models,
+        synth_model: synth_model,
+    }
+}
+
+/// Modo offline fake: `--provider fake` ou `SWARM_FAKE=1`/`true`.
+pub fn fake_requested(provider: std.Option<str>, fake_env: std.Option<str>) -> bool {
+    if provider is std.Option.Some { value: p } {
+        if p == "fake" {
+            return true
+        }
+    }
+    if fake_env is std.Option.Some { value: v } {
+        let lower = std.text.ascii_lower_str(v)
+        if lower == "1" || lower == "true" {
+            return true
+        }
+    }
+    false
+}
+
+/// Interpreta a primeira entrada de uma lista "provider:model,..." como override da
+/// síntese; `None` quando a lista é vazia ou não tem itens válidos.
+pub fn first_model_choice(raw: std.Option<str>, catalog: view std.Vec<swarm.CatalogEntry>, default_provider: str) -> std.Option<swarm.ModelChoice> {
+    match raw {
+        std.Option.Some { value: r } => {
+            let choices = swarm.parse_model_choices(r, catalog, default_provider)
+            match choices.get_view(0u64) {
+                std.Option.Some { value: c } => std.Option.Some { value: c.to_owned() },
+                std.Option.None => std.Option.None,
+            }
+        },
+        std.Option.None => std.Option.None,
+    }
+}
+
 pub const USAGE: str = """
-swarm - orquestrador multi-worker para a API da Adaption Labs
+swarm - orquestrador multi-worker para APIs OpenAI-compatíveis (Adaption Labs, OpenRouter, ...)
 
 Uso:
   swarm "tarefa"                 executa uma tarefa (descreva entre aspas)
   swarm -f tarefa.md             lê a tarefa de um arquivo (ou --task-file, --file)
   swarm -f -                     lê a tarefa do stdin
-  swarm proxy start              inicia o proxy local (127.0.0.1:8787)
+  swarm proxy start              inicia o proxy local (127.0.0.1:SWARM_PROXY_PORT, padrão 8787)
   swarm proxy stop               encerra o proxy local
   swarm proxy status             verifica se o proxy local está de pé
+  swarm providers list           lista os providers configurados (base_url, transporte, chave, modelos)
+  swarm providers check          testa GET <base_url>/models de cada provider (latência, nº de modelos)
   swarm -h | --help              esta ajuda
 
 Opções:
-  --context ARQUIVO              anexa um arquivo de contexto (repetível). Os workers
-                                 recebem o conteúdo; o planejador, o nome, o tamanho
+  --context ARQUIVO              anexa um arquivo de contexto (repetível, também -c ou --context-file).
+                                 Os workers recebem o conteúdo; o planejador, o nome, o tamanho
                                  e os primeiros 400 bytes; síntese e revisão, só o nome
-  --max-workers N                máximo de workers (padrão 6)
-  --dry-run                      roda só o planejador e exibe o plano
+  --max-workers N                máximo de workers (padrão 6; o planejador decide quantos usar, de 1 a N)
+  --dry-run                      roda só o planejador e exibe o plano (provider e model de cada etapa)
   --json                         stdout apenas com JSON (plano, resposta, uso, ids, log)
-  --planner-model MODELO         override do modelo do planejador (padrão glm-5.2)
-  --worker-model MODELO          força este modelo em todos os workers
-  --synth-model MODELO           override do modelo do sintetizador (padrão glm-5.2)
+  --planner-model MODELO         override do modelo do planejador (padrão glm-5.2; env SWARM_PLANNER_MODEL)
+  --worker-model MODELO          força este modelo em todos os workers ("provider:model" ou "model";
+                                 vírgula separa vários, aplicados em round-robin; env SWARM_WORKER_MODELS)
+  --synth-model MODELO           override do modelo do sintetizador (padrão glm-5.2; env SWARM_SYNTH_MODEL)
+  --provider NOME                provider padrão da execução (ex.: openrouter); "fake" ativa o modo
+                                 offline determinístico, sem chave, rede nem proxy (também env SWARM_FAKE=1)
   --worker-timeout N             timeout por worker em segundos (padrão 180)
 
-Autenticação: env ADAPTION_API_KEY ou ~/.config/adaption/api_key.
-Proxy local:   SWARM_BASE_URL (padrão http://127.0.0.1:8787/api/v1).
+Configuração:   ~/.config/swarm/providers.json (ou o caminho em SWARM_CONFIG); veja
+                examples/providers.example.json. SWARM_BASE_URL sobrescreve a base_url
+                do provider padrão (http:// força transporte direct); para host que não
+                seja adaptionlabs.ai, ADAPTION_API_KEY deixa de ser exigida.
+Autenticação:   chave via env ou arquivo por provider (ex.: ADAPTION_API_KEY ou
+                ~/.config/adaption/api_key); SWARM_API_KEY funciona como chave genérica de
+                fallback; nunca impressa, nem em providers list|check.
+Proxy local:    SWARM_PROXY_PORT (padrão 8787); o TLS 1.2 do upstream é feito por ele.
 """
 
 priv fn split_flag(arg: str) -> (str, std.Option<str>) {
@@ -98,6 +173,13 @@ priv fn parse_u64_flag(flag: str, move value: str) -> u64 fails { CliError } {
     }
 }
 
+priv fn push_context(mut opts: CliOptions, move v: str) fails { CliError } {
+    if v == "-" {
+        fail CliError.ContextFromStdin
+    }
+    opts.context_paths.push(v)
+}
+
 pub fn parse_cli(args: std.Vec<str>) -> CliRequest fails { CliError } {
     let opts = CliOptions {}
     let task = std.Option<str>.None
@@ -125,6 +207,20 @@ pub fn parse_cli(args: std.Vec<str>) -> CliRequest fails { CliError } {
             }
             fail CliError.UnknownProxyAction { action: action }
         }
+        if a == "providers" && i == 0u64 {
+            let j = i + 1u64
+            if j >= args.len() {
+                fail CliError.MissingValue { flag: "providers" }
+            }
+            let action = args[j].clone()
+            if action == "list" {
+                return CliRequest.ProvidersList
+            }
+            if action == "check" {
+                return CliRequest.ProvidersCheck
+            }
+            fail CliError.UnknownProvidersAction { action: action }
+        }
         if a.starts_with("--") {
             let (flag, inline) = split_flag(a)
             if flag == "--max-workers" {
@@ -141,10 +237,7 @@ pub fn parse_cli(args: std.Vec<str>) -> CliRequest fails { CliError } {
                 i = used
             } else if flag == "--context" || flag == "--context-file" {
                 let (v, used) = flag_value(args, i, inline, flag)?
-                if v == "-" {
-                    fail CliError.ContextFromStdin
-                }
-                opts.context_paths.push(v)
+                push_context(mut opts, v)?
                 i = used
             } else if flag == "--worker-timeout" {
                 let (v, used) = flag_value(args, i, inline, flag)?
@@ -162,6 +255,10 @@ pub fn parse_cli(args: std.Vec<str>) -> CliRequest fails { CliError } {
                 let (v, used) = flag_value(args, i, inline, flag)?
                 opts.synth_model = std.Option.Some { value: v }
                 i = used
+            } else if flag == "--provider" {
+                let (v, used) = flag_value(args, i, inline, flag)?
+                opts.provider = std.Option.Some { value: v }
+                i = used
             } else if flag == "--dry-run" {
                 opts.dry_run = true
             } else if flag == "--json" {
@@ -176,6 +273,10 @@ pub fn parse_cli(args: std.Vec<str>) -> CliRequest fails { CliError } {
             }
             task = std.Option.Some { value: v }
             from_file = true
+            i = used
+        } else if a == "-c" {
+            let (v, used) = flag_value(args, i, std.Option.None, a)?
+            push_context(mut opts, v)?
             i = used
         } else if a.starts_with("-") && a != "-" {
             fail CliError.UnknownFlag { flag: a }

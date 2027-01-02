@@ -140,3 +140,102 @@ test "tarefa posicional junto com arquivo falha nas duas ordens" {
     assert_rejected(["x", "--task-file", "t.md"])
     assert_rejected(["-f", "a.md", "--file", "b.md"])
 }
+
+test "swarm providers list|check" {
+    assert swarm.parse_cli(["providers", "list"])? is swarm.CliRequest.ProvidersList
+    assert swarm.parse_cli(["providers", "check"])? is swarm.CliRequest.ProvidersCheck
+    let bad: std.Result<swarm.CliRequest, swarm.CliError> = try swarm.parse_cli(["providers", "nope"])
+    assert bad is std.Result.Err(swarm.CliError.UnknownProvidersAction)
+    let missing: std.Result<swarm.CliRequest, swarm.CliError> = try swarm.parse_cli(["providers"])
+    assert missing is std.Result.Err
+}
+
+test "-c é atalho de --context" {
+    let req = swarm.parse_cli(["-c", "home.txt", "tarefa"])?
+    match req {
+        swarm.CliRequest.Run { task, opts, .. } => {
+            assert task == "tarefa"
+            assert opts.context_paths.len() == 1
+            assert opts.context_paths[0] == "home.txt"
+        },
+        _ => assert false,
+    }
+    let stdin: std.Result<swarm.CliRequest, swarm.CliError> = try swarm.parse_cli(["-c", "-", "x"])
+    assert stdin is std.Result.Err(swarm.CliError.ContextFromStdin)
+}
+
+test "USAGE documenta providers list|check, --provider e env vars de modelo" {
+    assert swarm.USAGE.contains("swarm providers list")
+    assert swarm.USAGE.contains("swarm providers check")
+    assert swarm.USAGE.contains("providers.json")
+    assert swarm.USAGE.contains("--provider")
+    assert swarm.USAGE.contains("SWARM_FAKE")
+    assert swarm.USAGE.contains("SWARM_PLANNER_MODEL")
+    assert swarm.USAGE.contains("SWARM_WORKER_MODELS")
+    assert swarm.USAGE.contains("SWARM_SYNTH_MODEL")
+    assert swarm.USAGE.contains("SWARM_API_KEY")
+}
+
+test "--provider parseia fake e nome de provider configurado" {
+    let req = swarm.parse_cli(["--provider", "fake", "tarefa"])?
+    match req {
+        swarm.CliRequest.Run { task, opts, .. } => {
+            assert task == "tarefa"
+            assert opts.provider == std.Option.Some { value: "fake" }
+        },
+        _ => assert false,
+    }
+    let req2 = swarm.parse_cli(["--provider=openrouter", "tarefa"])?
+    match req2 {
+        swarm.CliRequest.Run { opts, .. } => assert opts.provider == std.Option.Some { value: "openrouter" },
+        _ => assert false,
+    }
+}
+
+test "fake_requested reconhece --provider fake e SWARM_FAKE=1/true" {
+    assert swarm.fake_requested(std.Option.Some { value: "fake" }, std.Option.None)
+    assert swarm.fake_requested(std.Option.None, std.Option.Some { value: "1" })
+    assert swarm.fake_requested(std.Option.None, std.Option.Some { value: "true" })
+    assert swarm.fake_requested(std.Option.None, std.Option.Some { value: "TRUE" })
+    assert !swarm.fake_requested(std.Option.None, std.Option.None)
+    assert !swarm.fake_requested(std.Option.Some { value: "openrouter" }, std.Option.None)
+    assert !swarm.fake_requested(std.Option.None, std.Option.Some { value: "0" })
+    assert !swarm.fake_requested(std.Option.None, std.Option.Some { value: "sim" })
+}
+
+test "env vars de modelo: valores e precedência das flags de CLI" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SWARM_PLANNER_MODEL", "planner-env")
+        std.sys.Env.Test.set("SWARM_WORKER_MODELS", "qwen4-35b-a3b, deepseek-v4.1-flash-1017")
+        std.sys.Env.Test.set("SWARM_SYNTH_MODEL", "synth-env")
+        let sel = swarm.resolve_model_selection(swarm.CliOptions {})
+        assert sel.planner_model == "planner-env"
+        assert sel.worker_models == std.Option.Some { value: "qwen4-35b-a3b, deepseek-v4.1-flash-1017" }
+        assert sel.synth_model == std.Option.Some { value: "synth-env" }
+        // a flag de CLI tem precedência sobre a env var
+        let opts = swarm.CliOptions {
+            planner_model: std.Option.Some { value: "planner-flag" },
+            worker_model: std.Option.Some { value: "worker-flag" },
+            synth_model: std.Option.Some { value: "synth-flag" },
+        }
+        let sel2 = swarm.resolve_model_selection(opts)
+        assert sel2.planner_model == "planner-flag"
+        assert sel2.worker_models == std.Option.Some { value: "worker-flag" }
+        assert sel2.synth_model == std.Option.Some { value: "synth-flag" }
+        // flag parcial: só o que foi passado por flag vence a env
+        let opts3 = swarm.CliOptions { worker_model: std.Option.Some { value: "worker-flag" } }
+        let sel3 = swarm.resolve_model_selection(opts3)
+        assert sel3.planner_model == "planner-env"
+        assert sel3.synth_model == std.Option.Some { value: "synth-env" }
+        assert sel3.worker_models == std.Option.Some { value: "worker-flag" }
+    }
+}
+
+test "sem env vars a seleção usa os padrões e nenhum override" {
+    provide { std.sys.Env.Test } {
+        let sel = swarm.resolve_model_selection(swarm.CliOptions {})
+        assert sel.planner_model == swarm.DEFAULT_PLANNER_MODEL
+        assert sel.worker_models is std.Option.None
+        assert sel.synth_model is std.Option.None
+    }
+}

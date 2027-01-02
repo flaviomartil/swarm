@@ -1,35 +1,442 @@
-/// Carregamento de configuração: base URL e chave de API (nunca impressa nem logada).
+/// Configuração multi-provider: providers.json (~/.config/swarm/providers.json ou o caminho em
+/// SWARM_CONFIG), com fallback para a configuração padrão da Adaption Labs em memória. Chaves de
+/// API nunca ficam no JSON: apenas o nome da variável de ambiente e/ou o caminho de um arquivo.
 namespace swarm
 
+/// Como falar com o provider.
 @derive(Copy)
-pub enum ConfigError {
-    MissingApiKey,
+pub enum Transport {
+    /// `http.Client` direto (HTTPS com TLS 1.3 do Blood, ou HTTP puro).
+    Direct,
+    /// Via proxy local 127.0.0.1:SWARM_PROXY_PORT (que fala TLS 1.2), com o header
+    /// `X-Swarm-Upstream` apontando para a origem do provider.
+    Tls12Proxy,
+    /// `http://` => direct; `https://` => tenta direct (TLS 1.3) e cai para tls12-proxy
+    /// quando o erro é de transporte/TLS.
+    Auto,
 }
 
-/// `Authorization: Bearer <chave>`. Primeiro `ADAPTION_API_KEY`; se vazia/ausente,
-/// `~/.config/adaption/api_key` (com trim).
-pub fn load_api_key() -> str needs { std.sys.Env, std.sys.Fs } fails { ConfigError, std.sys.IoError, std.Malformed } {
-    if std.sys.Env.var("ADAPTION_API_KEY") is std.Option.Some { value } {
-        let k = value.trim().clone()
-        if !k.is_empty() {
-            return k
+pub fn parse_transport(s: str) -> std.Option<Transport> {
+    if s == "direct" {
+        return std.Option.Some { value: .Direct }
+    }
+    if s == "tls12-proxy" {
+        return std.Option.Some { value: .Tls12Proxy }
+    }
+    if s == "auto" {
+        return std.Option.Some { value: .Auto }
+    }
+    std.Option.None
+}
+
+pub fn transport_str(t: Transport) -> str {
+    match t {
+        .Direct => "direct",
+        .Tls12Proxy => "tls12-proxy",
+        .Auto => "auto",
+    }
+}
+
+/// Um modelo oferecido por um provider.
+pub struct ModelEntry {
+    pub id: str,
+    pub tags: std.Vec<str> = std.Vec.new(),
+    pub notes: std.Option<str> = .None,
+}
+
+/// Configuração de um provider (já validada/preenchida com defaults).
+pub struct ProviderConfig {
+    pub name: str,
+    pub base_url: str,
+    /// Nome da variável de ambiente com a chave (nunca a chave em si). Ausente para
+    /// providers locais sem autenticação (ex.: Ollama).
+    pub api_key_env: std.Option<str> = .None,
+    /// Caminho opcional de um arquivo com a chave (com trim; `~` expandido para $HOME).
+    pub api_key_file: std.Option<str> = .None,
+    pub transport: Transport = .Auto,
+    /// Headers extras enviados em toda chamada (ex.: HTTP-Referer do OpenRouter).
+    pub headers: std.Vec<(str, str)> = std.Vec.new(),
+    /// Nome do campo de limite de tokens no body (OpenAI novo usa "max_completion_tokens").
+    pub max_tokens_field: str = "max_tokens",
+    /// Quando false, o campo de max tokens nem entra no body JSON.
+    pub send_max_tokens: bool = true,
+    pub supports_streaming: bool = true,
+    pub models: std.Vec<ModelEntry> = std.Vec.new(),
+}
+
+/// Configuração completa de providers.
+pub struct ProvidersConfig {
+    pub default_provider: str,
+    pub providers: std.Vec<ProviderConfig>,
+}
+
+pub enum ConfigError {
+    /// Chave exigida pelo provider e não encontrada (nem em env nem em arquivo).
+    MissingApiKey,
+    /// providers.json existe mas é inválido.
+    Malformed { detail: str },
+}
+
+// ---- wire format de providers.json ----
+
+@derive(std.Json)
+priv struct RawModelEntry {
+    id: std.Option<str>,
+    tags: std.Option<std.Vec<str>>,
+    notes: std.Option<str>,
+}
+
+@derive(std.Json)
+priv struct RawProvider {
+    name: std.Option<str>,
+    base_url: std.Option<str>,
+    api_key_env: std.Option<str>,
+    api_key_file: std.Option<str>,
+    transport: std.Option<str>,
+    headers: std.Option<std.json.Value>,
+    max_tokens_field: std.Option<str>,
+    send_max_tokens: std.Option<bool>,
+    supports_streaming: std.Option<bool>,
+    models: std.Option<std.Vec<RawModelEntry>>,
+}
+
+@derive(std.Json)
+priv struct RawProvidersConfig {
+    default_provider: std.Option<str>,
+    providers: std.Option<std.Vec<RawProvider>>,
+}
+
+/// Interpreta o campo `headers`: aceita o objeto JSON `{"Header-Name": "value"}` (preferido)
+/// ou a lista `[{"name": "...", "value": "..."}]`.
+priv fn parse_headers(v: view std.json.Value) -> std.Vec<(str, str)> fails { ConfigError } {
+    let out = std.Vec.new<(str, str)>()
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let i = 0u64
+            while i < keys.len() {
+                let value = values.get(i)
+                let s = match value.as_str_view() {
+                    std.Option.Some { value: s } => s.to_owned(),
+                    std.Option.None => fail ConfigError.Malformed { detail: "headers: valor de header não é string" },
+                }
+                out.push((keys.get(i).clone(), s))
+                i += 1
+            }
+        },
+        std.json.Value.List { items } => {
+            let i = 0u64
+            while i < items.len() {
+                let item = items.get(i)
+                let name = match item.get_view("name") {
+                    std.Option.Some { value } => match value.as_str_view() {
+                        std.Option.Some { value: s } => s.to_owned(),
+                        std.Option.None => fail ConfigError.Malformed { detail: "headers: name não é string" },
+                    },
+                    std.Option.None => fail ConfigError.Malformed { detail: "headers: item sem name" },
+                }
+                let value = match item.get_view("value") {
+                    std.Option.Some { value } => match value.as_str_view() {
+                        std.Option.Some { value: s } => s.to_owned(),
+                        std.Option.None => fail ConfigError.Malformed { detail: "headers: value não é string" },
+                    },
+                    std.Option.None => fail ConfigError.Malformed { detail: "headers: item sem value" },
+                }
+                out.push((name, value))
+                i += 1
+            }
+        },
+        _ => fail ConfigError.Malformed { detail: "headers deve ser um objeto JSON ou uma lista de name/value" },
+    }
+    out
+}
+
+/// Interpreta providers.json (puro). Campos opcionais omissos ganham os defaults do schema.
+pub fn parse_config(text: str) -> ProvidersConfig fails { ConfigError } {
+    let raw = std.json.decode<RawProvidersConfig>(text) catch {
+        std.json.Bad { .. } => fail ConfigError.Malformed { detail: "JSON inválido" },
+    }
+    let raw_providers = raw.providers ?? std.Vec.new<RawProvider>()
+    if raw_providers.is_empty() {
+        fail ConfigError.Malformed { detail: "nenhum provider configurado" }
+    }
+    let providers = std.Vec.new<ProviderConfig>()
+    let i = 0u64
+    while i < raw_providers.len() {
+        let rp = raw_providers.get(i) ?? break
+        let name = match rp.name {
+            std.Option.Some { value } => value.clone(),
+            std.Option.None => fail ConfigError.Malformed { detail: "provider sem name" },
         }
+        let base_url = match rp.base_url {
+            std.Option.Some { value } => value.clone(),
+            std.Option.None => fail ConfigError.Malformed { detail: "provider '$name' sem base_url" },
+        }
+        if swarm.find_provider_by_name(providers, name) {
+            fail ConfigError.Malformed { detail: "provider duplicado: '$name'" }
+        }
+        let transport = match rp.transport {
+            std.Option.Some { value } => match swarm.parse_transport(value) {
+                std.Option.Some { value: t } => t,
+                std.Option.None => fail ConfigError.Malformed { detail: "transport inválido: '$value'" },
+            },
+            std.Option.None => Transport.Auto,
+        }
+        let headers = match rp.headers {
+            std.Option.Some { value } => swarm.parse_headers(value)?,
+            std.Option.None => std.Vec.new<(str, str)>(),
+        }
+        let models = std.Vec.new<ModelEntry>()
+        let raw_models = rp.models ?? std.Vec.new<RawModelEntry>()
+        let m = 0u64
+        while m < raw_models.len() {
+            let rm = raw_models.get(m) ?? break
+            let id = match rm.id {
+                std.Option.Some { value } => value.clone(),
+                std.Option.None => fail ConfigError.Malformed { detail: "modelo sem id no provider '$name'" },
+            }
+            models.push(ModelEntry { id: id, tags: rm.tags ?? std.Vec.new<str>(), notes: rm.notes })
+            m += 1
+        }
+        providers.push(ProviderConfig {
+            name: name,
+            base_url: base_url,
+            api_key_env: rp.api_key_env,
+            api_key_file: rp.api_key_file,
+            transport: transport,
+            headers: headers,
+            max_tokens_field: rp.max_tokens_field ?? "max_tokens",
+            send_max_tokens: rp.send_max_tokens ?? true,
+            supports_streaming: rp.supports_streaming ?? true,
+            models: models,
+        })
+        i += 1
+    }
+    let first = providers.get_view(0u64) ?? fail ConfigError.Malformed { detail: "nenhum provider configurado" }
+    let default_provider = raw.default_provider ?? first.name.clone()
+    if !swarm.find_provider_by_name(providers, default_provider) {
+        fail ConfigError.Malformed { detail: "provider padrão '$default_provider' não está configurado" }
+    }
+    ProvidersConfig { default_provider: default_provider, providers: providers }
+}
+
+priv fn find_provider_by_name(providers: view std.Vec<ProviderConfig>, name: str) -> bool {
+    let i = 0u64
+    while i < providers.len() {
+        match providers.get_view(i) {
+            std.Option.Some { value } => if value.name == name { return true },
+            std.Option.None => break,
+        }
+        i += 1
+    }
+    false
+}
+
+/// Configuração padrão em memória, equivalente à da Adaption Labs.
+pub fn default_config() -> ProvidersConfig {
+    let models = std.Vec.new<ModelEntry>()
+    models.push(ModelEntry { id: "glm-5.2", tags: ["planner", "synth", "reasoning"], notes: std.Option.Some { value: "default planner and synthesizer" } })
+    models.push(ModelEntry { id: "qwen4-35b-a3b", tags: ["worker", "fast"], notes: std.Option.Some { value: "fast general worker" } })
+    models.push(ModelEntry { id: "deepseek-v4.1-flash-1017", tags: ["worker", "fast", "coding"], notes: std.Option.Some { value: "strong coding and analysis worker" } })
+    models.push(ModelEntry { id: "glm-5.3-flash", tags: ["worker", "optional"], notes: std.Option.Some { value: "available via --worker-model" } })
+    let providers = std.Vec.new<ProviderConfig>()
+    providers.push(ProviderConfig {
+        name: "adaption",
+        base_url: "https://api.prod.adaptionlabs.ai/api/v1",
+        api_key_env: std.Option.Some { value: "ADAPTION_API_KEY" },
+        api_key_file: std.Option.Some { value: "~/.config/adaption/api_key" },
+        transport: .Tls12Proxy,
+        headers: std.Vec.new<(str, str)>(),
+        max_tokens_field: "max_tokens",
+        send_max_tokens: true,
+        supports_streaming: true,
+        models: models,
+    })
+    ProvidersConfig { default_provider: "adaption", providers: providers }
+}
+
+/// Expande `~` no início do caminho para o diretório home informado.
+pub fn expand_tilde(path: str, home: str) -> str {
+    if path == "~" {
+        return home.clone()
+    }
+    if path.starts_with("~/") {
+        return "$home${path[1u64..path.len()]}"
+    }
+    path.clone()
+}
+
+/// Caminho do providers.json: SWARM_CONFIG quando definida e não vazia, senão
+/// ~/.config/swarm/providers.json.
+pub fn config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("SWARM_CONFIG") is std.Option.Some { value } {
+        return value
     }
     let home = std.sys.Env.var("HOME") ?? "."
-    let path = "$home/.config/adaption/api_key"
-    if std.sys.Fs.exists(path)? {
-        let k = std.sys.Fs.read_text(path)?.trim().clone()
-        if !k.is_empty() {
-            return k
-        }
-    }
-    fail ConfigError.MissingApiKey
+    "$home/.config/swarm/providers.json"
 }
 
-/// `SWARM_BASE_URL` ou o proxy local padrão.
-pub fn load_base_url() -> str needs { std.sys.Env } {
-    match std.sys.Env.var("SWARM_BASE_URL") {
-        std.Option.Some { value } => if value.trim().is_empty() { swarm.DEFAULT_BASE_URL } else { value },
-        std.Option.None => swarm.DEFAULT_BASE_URL,
+/// Carrega a configuração; quando o arquivo não existe, devolve `default_config()`.
+pub fn load_config() -> ProvidersConfig needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, ConfigError } {
+    let path = config_path()
+    if !std.sys.Fs.exists(path)? {
+        return swarm.default_config()
     }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ConfigError.Malformed { detail: "falha ao ler o arquivo de providers" },
+        std.Malformed { .. } => fail ConfigError.Malformed { detail: "arquivo de providers não é texto UTF-8 válido" },
+    }
+    swarm.parse_config(text)?
+}
+
+/// Compatibilidade retroativa: SWARM_BASE_URL não-vazia sobrescreve a base_url do provider
+/// padrão; quando começa com `http://`, força o transporte `direct`. Quando a URL aponta
+/// para outro host (que não contenha `adaptionlabs.ai`), a chave específica da Adaption
+/// deixa de ser exigida: `api_key_env` vira `SWARM_API_KEY` quando definida, ou `None`
+/// (servidor local OpenAI-compatible/Ollama roda sem chave, sem falhar "chave ausente").
+pub fn apply_env_overrides(move cfg: ProvidersConfig) -> ProvidersConfig needs { std.sys.Env } {
+    let override_url = match std.sys.Env.var_non_empty("SWARM_BASE_URL") {
+        std.Option.Some { value } => value,
+        std.Option.None => return cfg,
+    }
+    let foreign_host = !override_url.contains("adaptionlabs.ai")
+    let generic_key = std.sys.Env.var_non_empty("SWARM_API_KEY")
+    let out = std.Vec.new<ProviderConfig>()
+    let i = 0u64
+    while i < cfg.providers.len() {
+        let p = cfg.providers.get_view(i) ?? break
+        if p.name == cfg.default_provider {
+            let q = p.to_owned()
+            q.base_url = override_url.clone()
+            if override_url.starts_with("http://") {
+                q.transport = .Direct
+            }
+            if foreign_host {
+                q.api_key_env = match generic_key {
+                    std.Option.Some { value: _set } => std.Option.Some { value: "SWARM_API_KEY" },
+                    std.Option.None => std.Option.None,
+                }
+                q.api_key_file = std.Option.None
+            }
+            out.push(q)
+        } else {
+            out.push(p.to_owned())
+        }
+        i += 1
+    }
+    ProvidersConfig { default_provider: cfg.default_provider.clone(), providers: out }
+}
+
+/// Localiza um provider pelo nome (borrow).
+pub fn find_provider(cfg: view ProvidersConfig, name: str) -> std.Option<view ProviderConfig> {
+    let i = 0u64
+    while i < cfg.providers.len() {
+        match cfg.providers.get_view(i) {
+            std.Option.Some { value } => if value.name == name { return std.Option.Some { value: value } },
+            std.Option.None => break,
+        }
+        i += 1
+    }
+    std.Option.None
+}
+
+/// Status da chave de um provider, para exibição (nunca imprime o valor da chave).
+pub enum KeyStatus {
+    OkEnv { var: str },
+    OkFile,
+    Missing,
+    /// Provider não exige chave (ex.: Ollama local).
+    NotRequired,
+}
+
+pub fn describe_key_status(s: KeyStatus) -> str {
+    match s {
+        KeyStatus.OkEnv { var } => "ok (env $var)",
+        KeyStatus.OkFile => "ok (file)",
+        KeyStatus.Missing => "missing",
+        KeyStatus.NotRequired => "none",
+    }
+}
+
+/// Dica curta de onde obter a chave, para mensagens de erro.
+pub fn key_hint(p: view ProviderConfig) -> str {
+    if p.api_key_env is std.Option.Some { value: var } {
+        if p.api_key_file is std.Option.Some { value: path } {
+            return "defina $var ou SWARM_API_KEY, ou crie $path com a chave"
+        }
+        return "defina $var ou SWARM_API_KEY"
+    }
+    if p.api_key_file is std.Option.Some { value: path } {
+        return "crie $path com a chave"
+    }
+    "provider não exige chave"
+}
+
+/// Status da chave do provider. Para providers com `api_key_env`: env específica primeiro,
+/// depois o fallback genérico `SWARM_API_KEY`, depois o arquivo. Falha de io/UTF-8 do
+/// arquivo propaga para o chamador decidir.
+pub fn key_status(p: view ProviderConfig) -> KeyStatus needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if p.api_key_env is std.Option.Some { value: var_name } {
+        match std.sys.Env.var_non_empty(var_name) {
+            std.Option.Some { value: _set } => return KeyStatus.OkEnv { var: var_name.clone() },
+            std.Option.None => (),
+        }
+        match std.sys.Env.var_non_empty("SWARM_API_KEY") {
+            std.Option.Some { value: _set } => return KeyStatus.OkEnv { var: "SWARM_API_KEY" },
+            std.Option.None => (),
+        }
+    }
+    if p.api_key_file is std.Option.Some { value: path } {
+        let home = std.sys.Env.var("HOME") ?? "."
+        let expanded = swarm.expand_tilde(path, home)
+        if std.sys.Fs.exists(expanded)? {
+            let k = std.sys.Fs.read_text(expanded)?.trim().clone()
+            if !k.is_empty() {
+                return KeyStatus.OkFile
+            }
+        }
+    }
+    if p.api_key_env is std.Option.Some { value: _env_var } {
+        return KeyStatus.Missing
+    }
+    if p.api_key_file is std.Option.Some { value: _file_path } {
+        return KeyStatus.Missing
+    }
+    KeyStatus.NotRequired
+}
+
+/// Resolve a chave do provider (trimmed); `None` quando ausente ou quando o provider não
+/// exige chave. Nunca falha: erros de io/UTF-8 do arquivo viram `None` (sem chave útil).
+/// Mesma ordem do `key_status`: env específica, `SWARM_API_KEY`, arquivo.
+pub fn load_provider_key(p: view ProviderConfig) -> std.Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if p.api_key_env is std.Option.Some { value: var_name } {
+        if std.sys.Env.var(var_name) is std.Option.Some { value } {
+            let k = value.trim().clone()
+            if !k.is_empty() {
+                return std.Option.Some { value: k }
+            }
+        }
+        if std.sys.Env.var("SWARM_API_KEY") is std.Option.Some { value } {
+            let k = value.trim().clone()
+            if !k.is_empty() {
+                return std.Option.Some { value: k }
+            }
+        }
+    }
+    if p.api_key_file is std.Option.Some { value: path } {
+        let home = std.sys.Env.var("HOME") ?? "."
+        let expanded = swarm.expand_tilde(path, home)
+        let exists = std.sys.Fs.exists(expanded) catch {
+            _ => false,
+        }
+        if exists {
+            let k = std.sys.Fs.read_text(expanded) catch {
+                _ => return std.Option.None,
+            }
+            let k = k.trim().clone()
+            if !k.is_empty() {
+                return std.Option.Some { value: k }
+            }
+        }
+    }
+    std.Option.None
 }

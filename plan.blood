@@ -1,4 +1,5 @@
-/// Plano de execução: contratos, extração/reparo de JSON e normalização.
+/// Plano de execução: contratos, catálogo de modelos utilizáveis e validação rigorosa
+/// do JSON devolvido pelo planejador.
 namespace swarm
 
 /// Plano validado produzido pelo planejador.
@@ -9,59 +10,380 @@ pub struct Plan {
     pub review: bool,
     pub reason: str,
     pub fallback: bool = false,
+    pub synth_provider: std.Option<str> = .None,
+    pub synth_model: std.Option<str> = .None,
 }
 
-/// Especificação de um worker.
+/// Especificação de um worker: papel, missão e o par provider/model escolhidos pelo
+/// planejador (ou pelos overrides de flags/env).
 @derive(std.Json)
 pub struct WorkerSpec {
     pub role: str,
-    pub prompt: str,
+    pub subtask: str,
+    pub provider: str,
     pub model: str,
 }
 
-@derive(std.Json)
-priv struct RawPlan {
-    complexity: std.Option<str>,
-    workers: std.Option<std.Vec<RawWorker>>,
-    review: std.Option<bool>,
-    reason: std.Option<str>,
+/// Um provider/model utilizável: entra no catálogo enviado ao planejador e na validação.
+pub struct CatalogEntry {
+    pub provider: str,
+    pub model: str,
+    pub tags: std.Vec<str>,
+    pub notes: std.Option<str>,
 }
 
-@derive(std.Json)
-priv struct RawWorker {
-    role: std.Option<str>,
-    prompt: std.Option<str>,
-    model: std.Option<str>,
+/// Uma escolha de provider/model (override de `--worker-model`/`SWARM_WORKER_MODELS`/síntese).
+pub struct ModelChoice {
+    pub provider: std.Option<str>,
+    pub model: str,
 }
 
-/// Modelos confirmados em `GET /models` nesta build da Adaption Labs.
-pub fn known_models() -> std.Vec<str> {
-    let v = std.Vec.new<str>()
-    v.push("gemma-4-26b-a4b-it")
-    v.push("gemma-4-31b-it")
-    v.push("glm-5.3-flash")
-    v.push("glm-5.2")
-    v.push("qwen3.5-397b")
-    v.push("qwen-SEA-LION-v5-397b-a17b-plus")
-    v.push("nemotron-SEA-LION-v4.8-120b-a12b")
-    v.push("qwen4-35b-a3b")
-    v.push("deepseek-v4.1-flash-1017")
-    v
+/// Erros concretos de validação do JSON do planejador (um item por problema encontrado).
+pub struct PlanValidationError {
+    pub errors: std.Vec<str>,
 }
 
 pub const DEFAULT_PLANNER_MODEL: str = "glm-5.2"
 pub const DEFAULT_SYNTH_MODEL: str = "glm-5.2"
 pub const DEFAULT_WORKER_MODEL: str = "deepseek-v4.1-flash-1017"
 
-/// glm-5.3-flash saiu da lista de modelos de worker sugeridos pelo planejador
-/// (estourou o timeout de 180s no teste real): plano vindo do planner com esse
-/// modelo é normalizado para o worker padrão. O uso explícito via
-/// `--worker-model glm-5.3-flash` continua válido, pois o override não passa
-/// por esta normalização.
-pub const RETIRED_WORKER_MODEL: str = "glm-5.3-flash"
+/// Monta o catálogo de modelos dos providers configurados e utilizáveis (chave presente —
+/// direta, via `SWARM_API_KEY` ou arquivo — ou provider que não exige chave, ex.: Ollama).
+/// Providers com chave ausente ficam de fora.
+pub fn build_catalog(cfg: view ProvidersConfig) -> std.Vec<CatalogEntry>
+  needs { std.sys.Env, std.sys.Fs }
+{
+    let out = std.Vec.new<CatalogEntry>()
+    let i = 0u64
+    while i < cfg.providers.len() {
+        let p = cfg.providers.get_view(i) ?? break
+        let status = swarm.key_status(p) catch {
+            _ => swarm.KeyStatus.Missing,
+        }
+        let usable = match status {
+            swarm.KeyStatus.Missing => false,
+            _ => true,
+        }
+        if usable {
+            let m = 0u64
+            while m < p.models.len() {
+                let model = p.models.get_view(m) ?? break
+                let entry = model.to_owned()
+                out.push(CatalogEntry { provider: p.name.clone(), model: entry.id.clone(), tags: entry.tags, notes: entry.notes })
+                m += 1
+            }
+        }
+        i += 1
+    }
+    out
+}
 
-pub fn is_known_model(model: str) -> bool {
-    known_models().contains(model)
+/// `true` quando o catálogo tem o par provider/model.
+pub fn catalog_has(catalog: view std.Vec<CatalogEntry>, provider: str, model: str) -> bool {
+    let i = 0u64
+    while i < catalog.len() {
+        let e = catalog.get_view(i) ?? break
+        if e.provider == provider && e.model == model {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Lista "provider/model" separada por vírgula, usada nas mensagens de erro de validação.
+pub fn catalog_choices(catalog: view std.Vec<CatalogEntry>) -> str {
+    let parts = std.Vec.new<str>()
+    let i = 0u64
+    while i < catalog.len() {
+        let e = catalog.get_view(i) ?? break
+        parts.push("${e.provider}/${e.model}")
+        i += 1
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Provider da primeira entrada do catálogo que oferece `model`.
+pub fn catalog_provider_for_model(catalog: view std.Vec<CatalogEntry>, model: str) -> std.Option<str> {
+    let i = 0u64
+    while i < catalog.len() {
+        let e = catalog.get_view(i) ?? break
+        if e.model == model {
+            return std.Option.Some { value: e.provider.clone() }
+        }
+        i += 1
+    }
+    std.Option.None
+}
+
+/// Interpreta uma lista separada por vírgula de entradas "provider:model" ou "model".
+/// Entrada só com modelo é resolvida no catálogo, caindo no provider padrão. Itens vazios
+/// são ignorados.
+pub fn parse_model_choices(raw: str, catalog: view std.Vec<CatalogEntry>, default_provider: str) -> std.Vec<ModelChoice> {
+    let out = std.Vec.new<ModelChoice>()
+    let pieces = std.Vec.new<str>()
+    let start = 0u64
+    let i = 0u64
+    while i < raw.len() {
+        if raw.byte(i) == 44u8 {
+            pieces.push(raw[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1
+    }
+    pieces.push(raw[start..raw.len()].clone())
+    let j = 0u64
+    while j < pieces.len() {
+        let piece = pieces.get_view(j) ?? break
+        let trimmed = piece.trim()
+        if !trimmed.is_empty() {
+            let (provider, model) = swarm.split_model_choice(trimmed)
+            let resolved = match provider {
+                std.Option.Some { value: pn } => std.Option.Some { value: pn },
+                std.Option.None => match swarm.catalog_provider_for_model(catalog, model.clone()) {
+                    std.Option.Some { value: pn } => std.Option.Some { value: pn },
+                    std.Option.None => std.Option.Some { value: default_provider.clone() },
+                },
+            }
+            out.push(ModelChoice { provider: resolved, model: model })
+        }
+        j += 1
+    }
+    out
+}
+
+/// Divide "provider:model" em (Some(provider), model); sem dois pontos, ou com qualquer
+/// lado vazio, devolve (None, peça inteira trimmada).
+priv fn split_model_choice(piece: str) -> (std.Option<str>, str) {
+    let idx = piece.find(":") catch {
+        std.NotFound => return (std.Option.None, piece.clone()),
+    }
+    let provider = piece[0u64..idx].trim().clone()
+    let model = piece[idx + 1u64..piece.len()].trim().clone()
+    if provider.is_empty() || model.is_empty() {
+        return (std.Option.None, piece.clone())
+    }
+    (std.Option.Some { value: provider }, model)
+}
+
+/// Plano de fallback: 1 worker com a tarefa original (provider vazio = provider padrão).
+pub fn fallback_plan(task: str, reason: str) -> Plan {
+    Plan {
+        complexity: "simple",
+        workers: [WorkerSpec { role: "worker-1", subtask: task.clone(), provider: "", model: DEFAULT_WORKER_MODEL }],
+        review: false,
+        reason: reason.clone(),
+        fallback: true,
+    }
+}
+
+priv fn json_is_object(v: view std.json.Value) -> bool {
+    match v {
+        std.json.Value.Object { keys, values } => true,
+        _ => false,
+    }
+}
+
+/// Campo string obrigatório: registra erro concreto em `errors` e devolve "" quando falta,
+/// tem tipo errado ou é vazio.
+priv fn req_str(obj: view std.json.Value, key: str, ctx: str, mut errors: std.Vec<str>) -> str {
+    match obj.get_view(key) {
+        std.Option.Some { value } => match value.as_str_view() {
+            std.Option.Some { value: s } => {
+                if s.trim().is_empty() {
+                    errors.push("$ctx: campo '$key' deve ser uma string não vazia")
+                    ""
+                } else {
+                    s.to_owned()
+                }
+            },
+            std.Option.None => {
+                errors.push("$ctx: campo '$key' deve ser uma string")
+                ""
+            },
+        },
+        std.Option.None => {
+            errors.push("$ctx: campo '$key' é obrigatório")
+            ""
+        },
+    }
+}
+
+/// Campo `provider` de um worker: opcional; ausente cai em `default_provider`.
+priv fn worker_provider(obj: view std.json.Value, ctx: str, default_provider: str, mut errors: std.Vec<str>) -> str {
+    match obj.get_view("provider") {
+        std.Option.Some { value } => match value.as_str_view() {
+            std.Option.Some { value: s } => {
+                if s.trim().is_empty() {
+                    errors.push("$ctx: campo 'provider' deve ser uma string não vazia")
+                    default_provider.clone()
+                } else {
+                    s.to_owned()
+                }
+            },
+            std.Option.None => {
+                errors.push("$ctx: campo 'provider' deve ser uma string")
+                default_provider.clone()
+            },
+        },
+        std.Option.None => default_provider.clone(),
+    }
+}
+
+/// Campo string opcional de síntese (`synth_provider`/`synth_model`): null ou ausente são
+/// aceitos; string vazia ou outro tipo registram erro.
+priv fn opt_synth_str(obj: view std.json.Value, key: str, mut errors: std.Vec<str>) -> std.Option<str> {
+    match obj.get_view(key) {
+        std.Option.None => std.Option.None,
+        std.Option.Some { value } => match value {
+            std.json.Value.Null => std.Option.None,
+            std.json.Value.Str { value: s } => {
+                if s.trim().is_empty() {
+                    errors.push("campo '$key' não pode ser uma string vazia")
+                    std.Option.None
+                } else {
+                    std.Option.Some { value: s.clone() }
+                }
+            },
+            _ => {
+                errors.push("campo '$key' deve ser uma string ou null")
+                std.Option.None
+            },
+        },
+    }
+}
+
+priv fn opt_complexity(obj: view std.json.Value) -> str {
+    match obj.get_view("complexity") {
+        std.Option.Some { value } => match value.as_str_view() {
+            std.Option.Some { value: s } => {
+                if s == "simple" || s == "medium" || s == "complex" {
+                    s.to_owned()
+                } else {
+                    "medium"
+                }
+            },
+            std.Option.None => "medium",
+        },
+        std.Option.None => "medium",
+    }
+}
+
+priv fn opt_review(obj: view std.json.Value) -> bool {
+    match obj.get_view("review") {
+        std.Option.Some { value } => match value {
+            std.json.Value.Bool { value: b } => b,
+            _ => false,
+        },
+        std.Option.None => false,
+    }
+}
+
+priv fn opt_reason(obj: view std.json.Value) -> str {
+    match obj.get_view("reason") {
+        std.Option.Some { value } => match value.as_str_view() {
+            std.Option.Some { value: s } => s.to_owned(),
+            std.Option.None => "",
+        },
+        std.Option.None => "",
+    }
+}
+
+/// Valida a saída do planejador e monta o `Plan`. Falha com TODOS os erros concretos
+/// encontrados (nunca engole silenciosamente): JSON ausente/inválido, `workers` fora do
+/// intervalo [1, max_workers], campos obrigatórios ausentes/vazios/de tipo errado e
+/// par provider/model fora do catálogo (quando o catálogo não está vazio, o erro lista
+/// as opções válidas). `synth_provider`/`synth_model` são opcionais e, quando presentes,
+/// também precisam existir no catálogo.
+pub fn validate_plan_json(raw: str, max_workers: u64, catalog: view std.Vec<CatalogEntry>, default_provider: str) -> Plan fails { PlanValidationError } {
+    let errors = std.Vec.new<str>()
+    let candidate = match swarm.extract_json(raw) {
+        std.Option.Some { value } => value,
+        std.Option.None => {
+            errors.push("a saída não contém um objeto JSON")
+            fail PlanValidationError { errors: errors }
+        },
+    }
+    let cleaned = swarm.strip_trailing_commas(candidate)
+    let value = std.json.decode<std.json.Value>(cleaned) catch {
+        std.json.Bad { .. } => {
+            errors.push("o JSON do planejador é inválido e não pôde ser decodificado")
+            fail PlanValidationError { errors: errors }
+        },
+    }
+    if !swarm.json_is_object(value) {
+        errors.push("o JSON deve ser um objeto com a chave 'workers'")
+        fail PlanValidationError { errors: errors }
+    }
+    let workers_v = match value.get_view("workers") {
+        std.Option.Some { value: v } => v,
+        std.Option.None => {
+            errors.push("campo 'workers' é obrigatório")
+            fail PlanValidationError { errors: errors }
+        },
+    }
+    if !workers_v.is_array() {
+        errors.push("campo 'workers' deve ser um array")
+        fail PlanValidationError { errors: errors }
+    }
+    let count = workers_v.len()
+    if count < 1u64 {
+        errors.push("campo 'workers' deve ter ao menos 1 worker")
+    }
+    if count > max_workers {
+        errors.push("campo 'workers' tem $count worker(s), acima do máximo de $max_workers")
+    }
+    let items = match workers_v {
+        std.json.Value.List { items } => items,
+        _ => fail PlanValidationError { errors: errors },
+    }
+    let specs = std.Vec.new<WorkerSpec>()
+    let bounded = std.num.min(count, std.num.max(max_workers, 1u64))
+    let i = 0u64
+    while i < bounded {
+        let item = items.get(i)
+        let ctx = "workers[$i]"
+        if swarm.json_is_object(item) {
+            let role = swarm.req_str(item, "role", ctx, mut errors)
+            let subtask = swarm.req_str(item, "subtask", ctx, mut errors)
+            let model = swarm.req_str(item, "model", ctx, mut errors)
+            let provider = swarm.worker_provider(item, ctx, default_provider, mut errors)
+            if catalog.len() > 0u64 && !swarm.catalog_has(catalog, provider.clone(), model.clone()) {
+                errors.push("$ctx: par provider/model desconhecido: '$provider/$model'; opções válidas: ${swarm.catalog_choices(catalog)}")
+            }
+            specs.push(WorkerSpec { role: role, subtask: subtask, provider: provider, model: model })
+        } else {
+            errors.push("$ctx: cada worker deve ser um objeto JSON com role, subtask, provider e model")
+        }
+        i += 1
+    }
+    let synth_provider = swarm.opt_synth_str(value, "synth_provider", mut errors)
+    let synth_model = swarm.opt_synth_str(value, "synth_model", mut errors)
+    if synth_model is std.Option.Some { value: sm } {
+        let sp = match synth_provider {
+            std.Option.Some { value: p } => p,
+            std.Option.None => default_provider.clone(),
+        }
+        if catalog.len() > 0u64 && !swarm.catalog_has(catalog, sp, sm.clone()) {
+            errors.push("síntese: par provider/model desconhecido: '$sp/$sm'; opções válidas: ${swarm.catalog_choices(catalog)}")
+        }
+    }
+    if !errors.is_empty() {
+        fail PlanValidationError { errors: errors }
+    }
+    if specs.is_empty() {
+        errors.push("campo 'workers' deve ter ao menos 1 worker")
+        fail PlanValidationError { errors: errors }
+    }
+    Plan {
+        complexity: swarm.opt_complexity(value),
+        workers: specs,
+        review: swarm.opt_review(value),
+        reason: swarm.opt_reason(value),
+        fallback: false,
+        synth_provider: synth_provider,
+        synth_model: synth_model,
+    }
 }
 
 /// Extrai o primeiro objeto JSON de `text`, tolerando cercas ```json e texto em volta.
@@ -127,83 +449,4 @@ pub fn strip_trailing_commas(json: str) -> str {
     out.to_str() catch {
         std.Malformed => json,
     }
-}
-
-/// Plano de fallback: 1 worker com a tarefa original.
-pub fn fallback_plan(task: str, reason: str) -> Plan {
-    Plan {
-        complexity: "simple",
-        workers: [WorkerSpec { role: "worker-1", prompt: task.clone(), model: DEFAULT_WORKER_MODEL }],
-        review: false,
-        reason: reason.clone(),
-        fallback: true,
-    }
-}
-
-fn normalize_plan(raw: RawPlan, task: str, max_workers: u64) -> Plan {
-    let cap = std.num.max(max_workers, 1u64)
-    let specs = std.Vec.new<WorkerSpec>()
-    let raw_workers = raw.workers ?? std.Vec.new<RawWorker>()
-    let n = std.num.min(raw_workers.len(), cap)
-    let i = 0u64
-    while i < n {
-        let w = match raw_workers.get_view(i) {
-            std.Option.Some { value } => value,
-            std.Option.None => break,
-        }
-        let role_default = "worker-${i + 1u64}"
-        let role_raw = match w.role {
-            std.Option.Some { value } => value.clone(),
-            std.Option.None => "",
-        }
-        let role = if role_raw.trim().is_empty() { role_default } else { role_raw }
-        let prompt_raw = match w.prompt {
-            std.Option.Some { value } => value.clone(),
-            std.Option.None => "",
-        }
-        let prompt = if prompt_raw.trim().is_empty() { task } else { prompt_raw }
-        let model = match w.model {
-            std.Option.Some { value } => if is_known_model(value) && value != RETIRED_WORKER_MODEL { value.clone() } else { DEFAULT_WORKER_MODEL },
-            std.Option.None => DEFAULT_WORKER_MODEL,
-        }
-        specs.push(WorkerSpec { role: role, prompt: prompt, model: model })
-        i += 1
-    }
-    if specs.is_empty() {
-        specs.push(WorkerSpec { role: "worker-1", prompt: task.clone(), model: DEFAULT_WORKER_MODEL })
-    }
-    let complexity_raw = match raw.complexity {
-        std.Option.Some { value } => value.clone(),
-        std.Option.None => "medium",
-    }
-    let complexity = if complexity_raw == "simple" || complexity_raw == "medium" || complexity_raw == "complex" {
-        complexity_raw
-    } else {
-        "medium"
-    }
-    let reason = match raw.reason {
-        std.Option.Some { value } => value.clone(),
-        std.Option.None => "",
-    }
-    Plan {
-        complexity: complexity,
-        workers: specs,
-        review: raw.review ?? false,
-        reason: reason,
-        fallback: false,
-    }
-}
-
-/// Interpreta a saída do planejador. Nunca falha: JSON ausente ou irrecuperável
-/// produz plano fallback de 1 worker com a tarefa original.
-pub fn parse_plan(text: str, task: str, max_workers: u64) -> Plan {
-    let candidate = match extract_json(text) {
-        std.Option.Some { value } => value,
-        std.Option.None => return fallback_plan(task, "planner não devolveu JSON; usando plano fallback"),
-    }
-    let cleaned = strip_trailing_commas(candidate)
-    let raw = std.json.decode<RawPlan>(cleaned) catch {
-        std.json.Bad { .. } => return fallback_plan(task, "JSON do planner irrecuperável; usando plano fallback"),
-    }
-    normalize_plan(raw, task, max_workers)
 }
