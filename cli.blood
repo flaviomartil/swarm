@@ -1,4 +1,4 @@
-/// Parsing de CLI (função pura, testável): `swarm "tarefa"`, `swarm -f arquivo.md`,
+/// Parsing de CLI (função pura, testável): `swarm "tarefa"`, `swarm -f arquivo.md|-`,
 /// `swarm proxy start|stop|status` e as opções.
 namespace swarm
 
@@ -13,6 +13,7 @@ pub enum CliRequest {
 pub enum CliError {
     MissingTask,
     MultipleTasks { extra: str },
+    ContextFromStdin,
     MissingValue { flag: str },
     UnknownFlag { flag: str },
     InvalidNumber { flag: str, value: str },
@@ -23,6 +24,7 @@ pub fn CliError.detail_str(e: CliError) -> str {
     match e {
         CliError.MissingTask => "faltou a tarefa (ex.: swarm \"sua tarefa\")",
         CliError.MultipleTasks { extra } => "mais de uma tarefa: '$extra'",
+        CliError.ContextFromStdin => "--context não aceita '-'; o stdin só vale para a tarefa (-f -)",
         CliError.MissingValue { flag } => "opção '$flag' precisa de um valor",
         CliError.UnknownFlag { flag } => "opção desconhecida: '$flag'",
         CliError.InvalidNumber { flag, value } => "valor inválido para '$flag': '$value'",
@@ -38,6 +40,7 @@ pub struct CliOptions {
     pub worker_model: std.Option<str> = .None,
     pub synth_model: std.Option<str> = .None,
     pub worker_timeout_s: u64 = 180,
+    pub context_paths: std.Vec<str> = std.Vec.new(),
 }
 
 pub const USAGE: str = """
@@ -45,13 +48,17 @@ swarm - orquestrador multi-worker para a API da Adaption Labs
 
 Uso:
   swarm "tarefa"                 executa uma tarefa (descreva entre aspas)
-  swarm -f tarefa.md             lê a tarefa de um arquivo
+  swarm -f tarefa.md             lê a tarefa de um arquivo (ou --task-file, --file)
+  swarm -f -                     lê a tarefa do stdin
   swarm proxy start              inicia o proxy local (127.0.0.1:8787)
   swarm proxy stop               encerra o proxy local
   swarm proxy status             verifica se o proxy local está de pé
   swarm -h | --help              esta ajuda
 
 Opções:
+  --context ARQUIVO              anexa um arquivo de contexto (repetível). Os workers
+                                 recebem o conteúdo; o planejador, o nome, o tamanho
+                                 e os primeiros 400 bytes; síntese e revisão, só o nome
   --max-workers N                máximo de workers (padrão 6)
   --dry-run                      roda só o planejador e exibe o plano
   --json                         stdout apenas com JSON (plano, resposta, uso, ids, log)
@@ -124,6 +131,21 @@ pub fn parse_cli(args: std.Vec<str>) -> CliRequest fails { CliError } {
                 let (v, used) = flag_value(args, i, inline, flag)?
                 opts.max_workers = parse_u64_flag(flag, v)?
                 i = used
+            } else if flag == "--file" || flag == "--task-file" {
+                let (v, used) = flag_value(args, i, inline, flag)?
+                if task is std.Option.Some {
+                    fail CliError.MultipleTasks { extra: v }
+                }
+                task = std.Option.Some { value: v }
+                from_file = true
+                i = used
+            } else if flag == "--context" || flag == "--context-file" {
+                let (v, used) = flag_value(args, i, inline, flag)?
+                if v == "-" {
+                    fail CliError.ContextFromStdin
+                }
+                opts.context_paths.push(v)
+                i = used
             } else if flag == "--worker-timeout" {
                 let (v, used) = flag_value(args, i, inline, flag)?
                 opts.worker_timeout_s = parse_u64_flag(flag, v)?
@@ -147,8 +169,11 @@ pub fn parse_cli(args: std.Vec<str>) -> CliRequest fails { CliError } {
             } else {
                 fail CliError.UnknownFlag { flag: a }
             }
-        } else if a == "-f" || a == "--file" {
+        } else if a == "-f" {
             let (v, used) = flag_value(args, i, std.Option.None, a)?
+            if task is std.Option.Some {
+                fail CliError.MultipleTasks { extra: v }
+            }
             task = std.Option.Some { value: v }
             from_file = true
             i = used

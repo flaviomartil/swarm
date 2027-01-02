@@ -1,0 +1,37 @@
+/// Testes das funções puras de anexos e do timeout de transporte.
+namespace swarm
+
+test "context_name descarta os diretórios" {
+    assert swarm.context_name("/home/alguem/capturas/login.txt") == "login.txt"
+    assert swarm.context_name("lote.md") == "lote.md"
+}
+
+test "anexos homônimos ganham nomes distintos" {
+    let files = std.Vec.new<swarm.ContextFile>()
+    swarm.add_context(mut files, "home/captura.txt", "a")
+    swarm.add_context(mut files, "lote/captura.txt", "b")
+    swarm.add_context(mut files, "login/captura.txt", "c")
+    assert files[0].name == "captura.txt"
+    assert files[1].name == "captura.txt#2"
+    assert files[2].name == "captura.txt#3"
+}
+
+test "excerpt não corta caractere UTF-8 no meio" {
+    assert swarm.excerpt("curto", 400) == "curto"
+    // "ação": 'ç' ocupa os bytes 1..3; cortar no byte 2 recua para o byte 1
+    assert swarm.excerpt("ação", 2) == "a [...]"
+    assert swarm.excerpt("ação", 3) == "aç [...]"
+}
+
+test "sem anexos a tarefa fica intacta em todas as etapas" {
+    let none = std.Vec.new<swarm.ContextFile>()
+    assert swarm.task_with_context("tarefa", none) == "tarefa"
+    assert swarm.task_with_manifest("tarefa", none) == "tarefa"
+    assert swarm.task_with_names("tarefa", none) == "tarefa"
+}
+
+test "transporte espera mais que o proxy pelos headers" {
+    let t = swarm.completion_timeout()
+    assert t.headers_ms > 300_000
+    assert t.total_ms == 0
+}
